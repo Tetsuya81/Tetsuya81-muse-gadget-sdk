@@ -101,6 +101,16 @@ menu "Muse"
             Keeps up to 32 KiB in PSRAM until reboot; receiver message slots
             use 256 KiB. No conversation text is written to flash.
 
+    config MUSE_CHAT_SESSIONS
+        bool "Muse sub-session switching and chat history view"
+        depends on MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && SPIRAM && MUSE_HATCH && !MUSE_UI_FREEINK && !MUSE_LATEST_REPLY
+        default n
+        help
+            Adds selectable Muse side-chat sub-sessions (persisted as session
+            IDs in NVS) and a left-side Chat tile (swipe right from Face) that
+            keeps multi-turn conversation history in PSRAM without auto-dismiss.
+            No conversation text is written to flash.
+
     choice MUSE_BOARD
         prompt "Board with the full UI"
         default MUSE_BOARD_NONE
@@ -561,6 +571,38 @@ menu "Muse"
             GB2312 rather than every CJK Unified Ideograph, and no Hangul:
             rarer characters and Korean show as boxes. Takes about 910 KB of
             flash, against about 1.2 MB.
+
+    config MUSE_CJK_FONT_NOTO_JP
+        bool "Draw Japanese captions with Noto Sans JP (2 bpp subset)"
+        depends on MUSE_CJK_FONT && !MUSE_UI_FREEINK && !MUSE_CJK_FONT_NOTO
+        default n
+        help
+            Anti-aliased Noto Sans JP Medium at 16 px (2 bpp) covering CJK
+            punctuation, kana, fullwidth forms, JIS X 0208 Level 1 kanji, and
+            2010 Joyo Kanji additions. Takes ~240 KB of flash instead of ~1.2 MB.
+
+    config MUSE_HIDE_POWER_HINT
+        bool "Hide bottom-left rim power hint icon"
+        depends on MUSE_ENABLED
+        default n
+        help
+            Omit the non-interactive rim power icon on boards with rim_controls.
+
+    config MUSE_DISABLE_POWER_LONG_OFF
+        bool "Disable long-press shutdown on the physical power button"
+        depends on MUSE_ENABLED
+        default n
+        help
+            Prevent accidental 1.5 s long-press power-off on the physical power
+            button; power off remains available from Settings.
+
+    config MUSE_DISABLE_MAIN_VOLUME_SWIPE
+        bool "Disable vertical volume drag on the main screen"
+        depends on MUSE_ENABLED
+        default n
+        help
+            Prevent accidental volume changes by dragging vertically on the main
+            screen; volume remains adjustable in Settings > Sound.
 
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"

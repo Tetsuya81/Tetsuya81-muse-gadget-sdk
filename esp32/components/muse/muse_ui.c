@@ -30,6 +30,10 @@
 #if CONFIG_MUSE_LATEST_REPLY
 #include "muse_latest_reply.h"
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_sessions.h"
+#include "muse_chat_view.h"
+#endif
 
 #include <stdatomic.h>
 #include "muse_options_ui.h"
@@ -211,6 +215,8 @@ static void tile_changed_cb(lv_event_t *e)
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
     muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+#elif CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_view_set_visible(lv_tileview_get_tile_active(tv) == muse_chat_view_tile());
 #endif
 }
 
@@ -1098,7 +1104,10 @@ static const lv_font_t *font_pick(const lv_font_t *full, const lv_font_t *compac
     return s_small ? compact : full;
 }
 
-#if CONFIG_MUSE_CJK_FONT_NOTO
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)
+#define CJK_FONT muse_font_cjk_noto_jp_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define CJK_FONT muse_font_cjk_noto_16
 #elif CONFIG_MUSE_CJK_FONT
@@ -1181,7 +1190,7 @@ static int caption_band_h(void)
 #define SMALL_BAND_Y ((s_tall || s_tv) ? -30 : -3)
 #endif
 
-#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
 /* A caption's font off a small screen's band: caption_font(), or with
  * CONFIG_MUSE_LATIN_FONT, Unifont's 8x16 for the whole of a caption with
  * accented letters and no CJK. */
@@ -1819,6 +1828,9 @@ static void apply_text_size(void)
  * paging, Settings, images and the wake cover keep their own touch handling. */
 static bool volume_swipe_allowed(void)
 {
+#if CONFIG_MUSE_DISABLE_MAIN_VOLUME_SWIPE
+    return false;
+#else
     if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
         s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
@@ -1834,6 +1846,7 @@ static bool volume_swipe_allowed(void)
     if (muse_video_is_open()) return false;
 #endif
     return true;
+#endif
 }
 
 static void volume_hint_opacity(void *obj, int32_t opacity)
@@ -1986,10 +1999,14 @@ static void build_screen(void)
         lv_obj_set_style_bg_opa(s_tv, LV_OPA_COVER, 0);
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
         bool left_pages = s_home;   /* pages left of the face or home */
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
         /* The latest reply first (column 0, muse_latest_reply.c); on the v1.0
          * home, Status between it and the home. */
+#if CONFIG_MUSE_LATEST_REPLY
         muse_latest_reply_build(s_tv, caption_font_for);
+#else
+        muse_chat_view_build(s_tv, caption_font_for);
+#endif
         left_pages = true;
         if (s_home) {
             s_status = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
@@ -2014,7 +2031,7 @@ static void build_screen(void)
          * shows as a different-coloured square around the character. */
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 3 : 2, 0, LV_DIR_LEFT);
 #else
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_LEFT);
@@ -2746,7 +2763,7 @@ static void update_control_hints(muse_mode_t mode)
     settings = settings || muse_passcode_ui_locked_face() || muse_passcode_ui_covering();   /* locked: no key hints */
     lv_obj_set_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN, settings);
     lv_obj_set_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN, settings);
-    lv_obj_set_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN, settings);
+    if (s_pwr_hint) lv_obj_set_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN, settings);
     static int last_mode = -1;
     if ((int)mode != last_mode) {
         /* Each rim icon in its key's color: yellow talks and blue is the speaker, or
@@ -2804,6 +2821,17 @@ static void build_volume_hint(void)
     lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* The standard glyphs: mic by the talk key, the speaker by its
+ * key (muted: volume_off), and power by the power key unless hidden. */
+static void build_rim_hints(lv_obj_t *scr)
+{
+    s_ptt_hint = make_control_icon(scr, &muse_board->talk_hint, MUSE_ICON_MIC, 0xffd060);
+    s_spk_hint = make_control_icon(scr, &muse_board->speaker_hint, MUSE_ICON_VOLUME_UP, 0x80bfff);
+#if !CONFIG_MUSE_HIDE_POWER_HINT
+    s_pwr_hint = make_control_icon(scr, &muse_board->power_hint, MUSE_ICON_POWER, 0xff8080);
+#endif
+}
+
 static void build_overlays(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -2813,7 +2841,7 @@ static void build_overlays(void)
     /* Page dots: Status, home, Settings on the v1.0 home; else face, Settings;
      * the latest reply's first (CONFIG_MUSE_LATEST_REPLY). Sized and placed
      * 8 px on a 20 px pitch at 466. */
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
     const int latest = 1;
 #else
     const int latest = 0;
@@ -2858,11 +2886,7 @@ static void build_overlays(void)
 
     if (muse_board->rim_controls) {
         /* Dedicated ownership: legacy chrome/reply hides must never claim it. */
-        /* The standard glyphs: mic by the talk key, the speaker by its
-         * key (muted: volume_off), power by the power key. */
-        s_ptt_hint = make_control_icon(scr, &muse_board->talk_hint, MUSE_ICON_MIC, 0xffd060);
-        s_spk_hint = make_control_icon(scr, &muse_board->speaker_hint, MUSE_ICON_VOLUME_UP, 0x80bfff);
-        s_pwr_hint = make_control_icon(scr, &muse_board->power_hint, MUSE_ICON_POWER, 0xff8080);
+        build_rim_hints(scr);
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
         /* During a push-to-talk call: what yellow does now, and that blue
          * hangs up. Under each rim icon, pushed out towards the rim, clear of
@@ -3063,7 +3087,7 @@ static bool update_sleep(void)
             muse_passcode_ui_screen_off();               /* an open keypad goes: a wake shows the locked face */
         }
         muse_menu_close();
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
         if (s_tv) lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
 #endif
         apply_brightness(0);
@@ -3185,6 +3209,8 @@ static void update_chrome(float now)
         bool reading = false;
 #if CONFIG_MUSE_LATEST_REPLY
         reading = active == muse_latest_reply_tile();
+#elif CONFIG_MUSE_CHAT_SESSIONS
+        reading = active == muse_chat_view_tile();
 #endif
         if (active != s_face && !reading && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
             muse_settings_ui_go_home();
@@ -3287,13 +3313,22 @@ static void update_chrome(float now)
     const lv_font_t *name_font = s_small ? &lv_font_unscii_8 : &lv_font_unscii_16;
     int name_cw = lv_font_get_glyph_width(name_font, 'M', ' ');
     const char *shown = paired ? "" : b.name;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    char sess_badge[MUSE_CHAT_LABEL_MAX + 2];
+    bool is_sess_badge = paired && muse_chat_view_badge(sess_badge, sizeof(sess_badge));
+    if (is_sess_badge) shown = sess_badge;
+#endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (muse_call_active()) shown = "";   /* the call's pill has its place */
 #endif
 #if LV_USE_SNAPSHOT
     if (!paired && s_bench_demo) shown = "MuseGadget-DEMO";
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!is_sess_badge && name_cw > 0 && (int)strlen(shown) * name_cw > (muse_board->rim_controls ? 280 : s_w)) {
+#else
     if (name_cw > 0 && (int)strlen(shown) * name_cw > (muse_board->rim_controls ? 280 : s_w)) {
+#endif
         const char *tail = strrchr(shown, '-');
         if (tail && tail[1]) {
             shown = tail + 1;
@@ -3302,6 +3337,9 @@ static void update_chrome(float now)
     if (strcmp(shown, lv_label_get_text(s_name_lbl)) != 0) {
         lv_label_set_text(s_name_lbl, shown);
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_theme_set_style_text_color(s_name_lbl, lv_color_hex(is_sess_badge ? COLOR_ACCENT : COLOR_DIM), 0);
+#endif
 
     /* The same card asks for the talk button when the Muse app pairs. */
     bool confirm = !b.passkey && muse_link_state() == MUSE_LINK_CONFIRM;
@@ -3980,6 +4018,9 @@ void muse_ui_page_name(char *buf, size_t n)
 #if CONFIG_MUSE_LATEST_REPLY
     } else if (lv_tileview_get_tile_active(s_tv) == muse_latest_reply_tile()) {
         strlcpy(buf, "latest_reply", n);
+#elif CONFIG_MUSE_CHAT_SESSIONS
+    } else if (lv_tileview_get_tile_active(s_tv) == muse_chat_view_tile()) {
+        strlcpy(buf, "chat", n);
 #endif
     } else if (lv_tileview_get_tile_active(s_tv) != s_settings) {
         strlcpy(buf, "face", n);
@@ -4078,6 +4119,8 @@ static void frame_tick_body(void)
 #endif
 #if CONFIG_MUSE_LATEST_REPLY
     muse_latest_reply_tick();
+#elif CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_view_tick();
 #endif
     update_control_hints(muse_state_mode(NULL));
     if (s_snapshot) {
@@ -4449,6 +4492,19 @@ void muse_ui_show_face(void)
     update_tileview_swipe();   /* still locked while the screen mic is held */
     lv_tileview_set_tile(s_tv, s_face, muse_board->epaper ? LV_ANIM_OFF : LV_ANIM_ON);
 }
+
+#if CONFIG_MUSE_CHAT_SESSIONS
+void muse_ui_open_chat_sessions(void)
+{
+    if (!s_tv) {
+        return;
+    }
+    s_swipe_enabled = true;
+    update_tileview_swipe();
+    s_face_active = false;
+    muse_chat_view_open_picker();
+}
+#endif
 
 void muse_ui_set_swipe_enabled(bool enabled)
 {

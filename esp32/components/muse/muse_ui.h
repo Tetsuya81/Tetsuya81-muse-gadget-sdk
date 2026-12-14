@@ -70,6 +70,10 @@ bool muse_ui_run_in_lvgl(void (*fn)(const char *arg), const char *arg);
 
 /* Slide back to the face (e.g. when a talk starts). */
 void muse_ui_show_face(void);
+#if CONFIG_MUSE_CHAT_SESSIONS
+/* Switches to the Chat tile and opens its session picker (LVGL task). */
+void muse_ui_open_chat_sessions(void);
+#endif
 /* Settings sub-pages turn off the tile swipe so they can use horizontal gestures. */
 void muse_ui_set_swipe_enabled(bool enabled);
 /* Temporarily applies a brightness while a slider is dragged. */

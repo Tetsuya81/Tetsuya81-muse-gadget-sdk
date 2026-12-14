@@ -42,6 +42,10 @@
 #include "muse_photo_note.h"
 #endif
 #include "muse_settings.h"
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_session_ext.h"
+#include "muse_chat_sessions.h"
+#endif
 #include "muse_motion.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
@@ -490,6 +494,9 @@ typedef struct {
     int64_t at_us;   /* when it was recorded */
     int tries;
     unsigned owner;  /* s_notes_owner when its recording began */
+#if CONFIG_MUSE_CHAT_SESSIONS
+    char session[MUSE_CHAT_SESSION_MAX + 1];  /* captured at record start */
+#endif
 } held_note_t;
 
 static int s_held_count;
@@ -498,6 +505,9 @@ static atomic_uint s_notes_owner;
 static volatile bool s_waiting;        /* muse_voice_notes_waiting() */
 #if HOLD_NOTES
 static unsigned s_rec_owner;   /* s_notes_owner when the note in s_rec began: one recorded across a change is the last owner's */
+#if CONFIG_MUSE_CHAT_SESSIONS
+static char s_rec_session[MUSE_CHAT_SESSION_MAX + 1];
+#endif
 static held_note_t s_held[HELD_MAX];   /* oldest first */
 static int64_t s_next_send_us;
 static int64_t s_send_backoff_us = RETRY_MIN_US;
@@ -864,7 +874,11 @@ static void feed_live(void)
 static void go_live(void)
 {
     if (hands_free_off()) return;
+#if HOLD_NOTES && CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_turn_begin_session(s_rec_session);
+#else
     muse_hatch_turn_begin();
+#endif
     s_live = s_tried = true;
     s_sent = 0;
     feed_live();
@@ -1599,13 +1613,17 @@ static void hold_rec(bool tried)
         return;
     }
     int16_t *pcm = heap_caps_realloc(s_rec, s_rec_n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_held[s_held_count++] = (held_note_t){
+    held_note_t *dst = &s_held[s_held_count++];
+    *dst = (held_note_t){
         .pcm = pcm ? pcm : s_rec,
         .frames = s_rec_n,
         .at_us = esp_timer_get_time(),
         .tries = tried,
         .owner = s_rec_owner,
     };
+#if CONFIG_MUSE_CHAT_SESSIONS
+    strlcpy(dst->session, s_rec_session, sizeof(dst->session));
+#endif
     s_rec = NULL;
     if (tried) {
         back_off();
@@ -1707,7 +1725,11 @@ static bool send_held(bool asleep)
     ESP_LOGI(TAG, "sending a saved note%s: %.1fs, from %llds ago, try %d", asleep ? " (asleep)" : "",
              (double)h->frames / MUSE_AUDIO_RATE, (long long)((esp_timer_get_time() - h->at_us) / 1000000),
              h->tries + 1);
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_turn_begin_session(h->session);
+#else
     muse_hatch_turn_begin();
+#endif
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
     muse_hatch_ev_t landed = fed == FED ? wait_landed() : MUSE_HATCH_EV_NONE;
@@ -1764,7 +1786,11 @@ static bool send_held(bool quiet)
         muse_state_set_mode(MUSE_MODE_THINKING);
         muse_state_set_caption("Sending saved note");
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_turn_begin_session(h->session);
+#else
     muse_hatch_turn_begin();
+#endif
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
     bool delivered = false, interrupted = false;
@@ -1932,6 +1958,9 @@ static bool can_record(void)
         s_next_send_us = 0;   /* the saved ones go first, right after */
     }
     s_rec_owner = atomic_load(&s_notes_owner);   /* the owner this recording is for */
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_session_get(s_rec_session);
+#endif
     s_rec = heap_caps_malloc(MAX_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rec) {
         ESP_LOGE(TAG, "no memory to keep a note");

@@ -127,6 +127,7 @@ typedef struct {
     int (*wifi_proxy_get)(const char *ssid, network_proxy_config_t *out);
     bool (*wifi_proxy_set)(const char *ssid, const network_proxy_config_t *proxy);
     void (*wifi_forget)(const char *ssid);        /* one saved network; empty forgets them all */
+    bool (*wifi_select)(const char *ssid);        /* join a saved network as saved; false if not saved */
     /* Developer > Tests > Ask Muse for an image (main/session_image.h); NULL
      * where the gadget has no such test. From the LVGL task. */
     bool (*image_ask)(char *why, size_t why_cap); /* false with the reason */

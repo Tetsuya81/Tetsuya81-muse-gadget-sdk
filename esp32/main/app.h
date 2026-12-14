@@ -70,6 +70,9 @@ bool app_resetup_open(void);
 void app_wifi_set_credentials(const char *ssid, const char *password, bool hidden);
 // Forgets one saved network; the next takes its place if it was first.
 bool app_wifi_forget(const char *ssid);
+// Puts a saved network first as it was saved (password, kind, hidden, proxy):
+// the person's choice, so it ends a trial. False if it isn't saved or joinable.
+bool app_wifi_select_saved(const char *ssid);
 
 // Joins a saved network under the setup operation gate: scans, then tries the
 // saved networks that showed up, strongest first, and probes for the hidden

@@ -282,6 +282,7 @@ bool muse_link_image_ask(char *why, size_t why_cap) { snprintf(why, why_cap, "no
 bool muse_link_image_status(char *out, size_t cap) { (void)out; (void)cap; return false; }
 void muse_wifi_apply(void) {}
 void muse_wifi_forget(const char *ssid) { (void)ssid; }
+bool muse_wifi_connect_saved(const char *ssid) { (void)ssid; return false; }
 int muse_wifi_saved(muse_wifi_saved_t *out, int max) { (void)out; (void)max; return 0; }
 esp_err_t muse_wifi_scan(void) { return ESP_OK; }
 int muse_wifi_scan_results(muse_wifi_ap_t *out, int max, uint32_t *gen) { (void)out; (void)max; if (gen) *gen = 0; return 0; }

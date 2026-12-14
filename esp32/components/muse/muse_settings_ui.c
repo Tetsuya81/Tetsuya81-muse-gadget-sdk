@@ -44,6 +44,9 @@
 #include "muse_board.h"
 #include "muse_touch.h"
 #include "muse_chat.h"
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_sessions.h"
+#endif
 #include "muse_icons.h"
 #include "muse_input.h"
 #include "muse_lang.h"
@@ -233,6 +236,10 @@ static char s_proxy_ssid[MUSE_SSID_MAX + 1];
 static network_proxy_config_t s_proxy_edit;
 static lv_obj_t *s_proxy_mode, *s_proxy_host, *s_proxy_port, *s_proxy_user, *s_proxy_pass, *s_proxy_status;
 static bool s_proxy_saving;
+static bool s_proxy_off_saving;   /* the draft goes once Off is saved; an edit since keeps it */
+static void tick_proxy(void);
+static lv_obj_t *s_net_connect, *s_net_forget_lbl;
+static int64_t s_net_forget_armed_us;
 #if CONFIG_MUSE_UI_THEME
 static lv_obj_t *s_appearance,*s_appearance_mode,*s_home_appearance,*s_appearance_status;
 #endif
@@ -289,12 +296,13 @@ static muse_wifi_ap_t s_aps[MAX_APS];
 static muse_wifi_saved_t s_saved[MUSE_WIFI_SAVED_MAX];
 static lv_obj_t *s_saved_vals[MUSE_WIFI_SAVED_MAX];
 static int s_saved_n = -1;   /* as listed; -1 before the first fill */
-static int s_forget_armed = -1;
-static int64_t s_forget_armed_us;
 static char s_join_ssid[MUSE_SSID_MAX + 1];
 
 /* Muse page. */
 static lv_obj_t *s_hatch_status, *s_hatch_host, *s_hatch_vm, *s_hatch_token, *s_hatch_sdk_token;
+#if CONFIG_MUSE_CHAT_SESSIONS
+static lv_obj_t *s_hatch_session;
+#endif
 static lv_obj_t *s_link_status, *s_link_reset_lbl;
 static int64_t s_link_reset_armed_us;
 static int64_t s_sdk_token_bad_us;   /* when an invalid SDK token was entered */
@@ -1341,11 +1349,16 @@ static bool is_saved(const char *ssid)
     return false;
 }
 
-/* A saved network asks again too, in case its password changed. */
+/* A saved network joins with its saved password and proxy; its page changes the password. */
 static void on_wifi_ap(lv_event_t *e)
 {
     const muse_wifi_ap_t *ap = &s_aps[(int)(intptr_t)lv_event_get_user_data(e)];
     strlcpy(s_join_ssid, ap->ssid, sizeof(s_join_ssid));
+    if (is_saved(ap->ssid)) {
+        /* Refused: forgotten since the list was drawn, which the next tick shows. */
+        (void)muse_wifi_connect_saved(ap->ssid);
+        return;
+    }
     if (ap->secure) {
         open_text(ap->ssid, "", true, MUSE_PASS_MAX, "Password", on_wifi_pass, s_wifi);
     } else {
@@ -1368,20 +1381,6 @@ static void on_wifi_other(lv_event_t *e)
     open_text("Other network", "", false, MUSE_SSID_MAX, "Network name", on_other_ssid, s_wifi);
 }
 
-/* Two taps within a few seconds forget a saved network. */
-static void on_wifi_saved(lv_event_t *e)
-{
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    int64_t now = esp_timer_get_time();
-    if (s_forget_armed == i && now - s_forget_armed_us < 4000000) {
-        muse_wifi_forget(s_saved[i].ssid);
-        s_forget_armed = -1;
-        return;
-    }
-    s_forget_armed = i;
-    s_forget_armed_us = now;
-}
-
 static bool same_saved(const muse_wifi_saved_t *a, int n)
 {
     if (n != s_saved_n) {
@@ -1397,10 +1396,11 @@ static bool same_saved(const muse_wifi_saved_t *a, int n)
 
 /* A proxy belongs to the selected remembered network. Saving uses Link's
  * internal-stack keeper, just as the Wi-Fi credential editor does. */
-static void proxy_host_done(const char *text) { strlcpy(s_proxy_edit.host, text, sizeof(s_proxy_edit.host)); }
-static void proxy_user_done(const char *text) { strlcpy(s_proxy_edit.username, text, sizeof(s_proxy_edit.username)); }
-static void proxy_pass_done(const char *text) { strlcpy(s_proxy_edit.password, text, sizeof(s_proxy_edit.password)); }
+static void proxy_host_done(const char *text) { s_proxy_off_saving = false; strlcpy(s_proxy_edit.host, text, sizeof(s_proxy_edit.host)); }
+static void proxy_user_done(const char *text) { s_proxy_off_saving = false; strlcpy(s_proxy_edit.username, text, sizeof(s_proxy_edit.username)); }
+static void proxy_pass_done(const char *text) { s_proxy_off_saving = false; strlcpy(s_proxy_edit.password, text, sizeof(s_proxy_edit.password)); }
 static void proxy_port_done(const char *text) {
+    s_proxy_off_saving = false;
     char *end;
     long port = strtol(text, &end, 10);
     s_proxy_edit.port = *text && !*end && port > 0 && port <= 65535 ? port : 0;
@@ -1408,9 +1408,9 @@ static void proxy_port_done(const char *text) {
 
 static void on_proxy_mode(lv_event_t *e) {
     (void)e;
+    s_proxy_off_saving = false;
     s_proxy_edit.type = s_proxy_edit.type == NETWORK_PROXY_OFF ? NETWORK_PROXY_HTTP
                        : s_proxy_edit.type == NETWORK_PROXY_HTTP ? NETWORK_PROXY_SOCKS5 : NETWORK_PROXY_OFF;
-    if (s_proxy_edit.type == NETWORK_PROXY_OFF) network_proxy_wipe(&s_proxy_edit, sizeof(s_proxy_edit));
 }
 
 static void on_proxy_field(lv_event_t *e) {
@@ -1425,22 +1425,65 @@ static void on_proxy_field(lv_event_t *e) {
 
 static void on_proxy_save(lv_event_t *e) {
     (void)e;
-    if (!network_proxy_valid(&s_proxy_edit)) {
+    if (s_proxy_saving) return;   /* one save at a time: its result is the one shown */
+    /* Off keeps the fields while cycling modes; once Off is saved they go. */
+    static const network_proxy_config_t off = { .type = NETWORK_PROXY_OFF };
+    bool turning_off = s_proxy_edit.type == NETWORK_PROXY_OFF;
+    if (!turning_off && !network_proxy_valid(&s_proxy_edit)) {
         set_text(s_proxy_status, "Check server, port and authentication");
         return;
     }
-    s_proxy_saving = muse_link_wifi_proxy_set(s_proxy_ssid, &s_proxy_edit);
+    s_proxy_saving = muse_link_wifi_proxy_set(s_proxy_ssid, turning_off ? &off : &s_proxy_edit);
+    s_proxy_off_saving = s_proxy_saving && turning_off;
     set_text(s_proxy_status, s_proxy_saving ? "Saving..." : "Busy or network forgotten; try again");
 }
 
+static void on_net_connect(lv_event_t *e) {
+    (void)e;
+    tick_proxy();
+    if (lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN)) return;
+    if (muse_wifi_connect_saved(s_proxy_ssid)) {
+        go_back();
+    } else {
+        set_text(s_proxy_status, "Can't switch to it");
+    }
+}
+
+/* Back to Wi-Fi after: a new password can change the network's kind, which drops its proxy. */
+static void on_net_password(lv_event_t *e) {
+    (void)e;
+    lv_obj_t *prev = s_proxy;
+    strlcpy(s_join_ssid, s_proxy_ssid, sizeof(s_join_ssid));
+    network_proxy_wipe(&s_proxy_edit, sizeof(s_proxy_edit));
+    open_text(s_join_ssid, "", true, MUSE_PASS_MAX, "Empty if it's open", on_wifi_pass, s_wifi);
+    drop(prev);
+}
+
+/* Two taps within 3 s forget the network. */
+static void on_net_forget(lv_event_t *e) {
+    (void)e;
+    int64_t now = esp_timer_get_time();
+    if (s_net_forget_armed_us && now - s_net_forget_armed_us < 3000000) {
+        muse_wifi_forget(s_proxy_ssid);
+        go_back();
+        return;
+    }
+    s_net_forget_armed_us = now;
+    set_text(s_net_forget_lbl, "Tap again to forget");
+}
+
+/* A saved network's page: join it, its proxy, its password, forget it. */
 static void on_wifi_proxy(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     strlcpy(s_proxy_ssid, s_saved[i].ssid, sizeof(s_proxy_ssid));
     muse_link_wifi_proxy_get(s_proxy_ssid, &s_proxy_edit);
     s_proxy_saving = false;
+    s_net_forget_armed_us = 0;
     lv_obj_t *list;
-    s_proxy = page(s_tile, "PROXY", true, &list);
+    s_proxy = page(s_tile, "NETWORK", true, &list);
     note(list, s_proxy_ssid);
+    if (s_saved[i].hidden) note(list, "Hidden network");
+    s_net_connect = button(list, "Connect", COLOR_ACCENT, on_net_connect, NULL);
     row(list, NULL, "Configure Proxy", &s_proxy_mode, on_proxy_mode, NULL);
     row(list, NULL, "Server", &s_proxy_host, on_proxy_field, (void *)0);
     row(list, NULL, "Port", &s_proxy_port, on_proxy_field, (void *)1);
@@ -1448,6 +1491,9 @@ static void on_wifi_proxy(lv_event_t *e) {
     row(list, NULL, "Password", &s_proxy_pass, on_proxy_field, (void *)3);
     button(list, "Save", COLOR_ACCENT, on_proxy_save, NULL);
     s_proxy_status = note(list, "Cloud connections use this network's proxy. Local traffic stays direct.");
+    row(list, NULL, "Change password", NULL, on_net_password, NULL);
+    button(list, "Forget network", COLOR_DANGER, on_net_forget, &s_net_forget_lbl);
+    tick_proxy();
     show(s_proxy);
 }
 
@@ -1462,12 +1508,26 @@ static void tick_proxy(void) {
     set_text(s_proxy_port, s_proxy_edit.port ? port : "");
     set_text(s_proxy_user, s_proxy_edit.username);
     set_text(s_proxy_pass, s_proxy_edit.password[0] ? "********" : "");
+    muse_wifi_status_t w;
+    muse_wifi_status(&w);
+    /* Nothing to join: on it already, or Wi-Fi is off. */
+    bool hide = w.state == MUSE_WIFI_OFF || (w.state == MUSE_WIFI_CONNECTED && !strcmp(w.ssid, s_proxy_ssid));
+    if (hide != lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN, hide);
+    }
+    if (s_net_forget_armed_us && esp_timer_get_time() - s_net_forget_armed_us >= 3000000) {
+        s_net_forget_armed_us = 0;
+        set_text(s_net_forget_lbl, "Forget network");
+    }
     if (s_proxy_saving) {
         network_proxy_config_t check;
         int state = muse_link_wifi_proxy_get(s_proxy_ssid, &check);
         network_proxy_wipe(&check, sizeof(check));
         if (state != 1) {
             s_proxy_saving = false;
+            /* Unless the mode changed meanwhile: then the fields are being used. */
+            if (state == 0 && s_proxy_off_saving) network_proxy_wipe(&s_proxy_edit, sizeof(s_proxy_edit));
+            s_proxy_off_saving = false;
             set_text(s_proxy_status, state == 0 ? "Saved" : "Save failed; try again");
         }
     }
@@ -1482,36 +1542,37 @@ static void rebuild_saved_list(void)
     }
     memcpy(s_saved, saved, n * sizeof(saved[0]));
     s_saved_n = n;
-    s_forget_armed = -1;
     s_shown_scan_gen = UINT32_MAX;   /* re-mark the saved ones in the scan list */
     lv_obj_clean(s_wifi_saved);
     if (n) {
         note(s_wifi_saved, "Saved networks");
     }
     for (int i = 0; i < n; i++) {
-        row(s_wifi_saved, LV_SYMBOL_WIFI, saved[i].ssid, &s_saved_vals[i], on_wifi_saved, (void *)(intptr_t)i);
-        row(s_wifi_saved, NULL, "Configure Proxy", NULL, on_wifi_proxy, (void *)(intptr_t)i);
+        row(s_wifi_saved, LV_SYMBOL_WIFI, saved[i].ssid, &s_saved_vals[i], on_wifi_proxy, (void *)(intptr_t)i);
     }
 }
 
+/* Each saved network's proxy ("SOCKS5", "Direct"), green when it's the one in use; its state without one. */
 static void tick_saved_list(const muse_wifi_status_t *w)
 {
-    if (s_forget_armed >= 0 && esp_timer_get_time() - s_forget_armed_us >= 4000000) {
-        s_forget_armed = -1;
-    }
     for (int i = 0; i < s_saved_n; i++) {
-        const char *text = "";
+        const char *state = NULL;
         uint32_t color = COLOR_DIM;
-        if (i == s_forget_armed) {
-            text = "Tap to forget";
-            color = COLOR_DANGER;
-        } else if (w->state == MUSE_WIFI_CONNECTED && !strcmp(w->ssid, s_saved[i].ssid)) {
-            text = "Connected";
+        if (w->state == MUSE_WIFI_CONNECTED && !strcmp(w->ssid, s_saved[i].ssid)) {
+            state = "Connected";
             color = COLOR_OK;
         } else if (s_saved[i].hidden) {
-            text = "Hidden";
+            state = "Hidden";
         }
-        set_text(s_saved_vals[i], text);
+        network_proxy_config_t proxy = { 0 };
+        /* -1: no proxy settings to show */
+        bool known = muse_link_wifi_proxy_get(s_saved[i].ssid, &proxy) != -1;
+        const char *kind = !known ? NULL : proxy.type == NETWORK_PROXY_OFF ? "Direct"
+                         : proxy.type == NETWORK_PROXY_SOCKS5 ? "SOCKS5"
+                         : proxy.type == NETWORK_PROXY_HTTP ? "HTTP" : "Invalid";
+        network_proxy_wipe(&proxy, sizeof(proxy));
+        /* One word: the row's value fits beside a long name on a round screen. */
+        set_text(s_saved_vals[i], kind ? kind : state ? state : "");
         muse_theme_set_style_text_color(s_saved_vals[i], lv_color_hex(color), 0);
     }
 }
@@ -1568,7 +1629,6 @@ static void build_wifi_page(lv_obj_t *tile)
     s_wifi = page(tile, "Wi-Fi", true, &list);
     s_shown_scan_gen = UINT32_MAX;   /* the lists start empty */
     s_saved_n = -1;
-    s_forget_armed = -1;
     s_wifi_sw = switch_row(list, "Wi-Fi", muse_settings_wifi_on(), on_wifi_sw);
     s_wifi_status = note(list, "");
 
@@ -1584,7 +1644,7 @@ static void build_wifi_page(lv_obj_t *tile)
         snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
         lv_label_set_text(mac, buf);
     }
-    note(list, "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.");
+    note(list, "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one to join it, set its proxy or forget it.");
 }
 
 static void tick_wifi(void)
@@ -1708,6 +1768,15 @@ static void on_link_reset(lv_event_t *e)
     set_text(s_link_reset_lbl, "Tap again to reset");
 }
 
+#if CONFIG_MUSE_CHAT_SESSIONS
+static void on_hatch_session(lv_event_t *e)
+{
+    (void)e;
+    muse_settings_ui_go_home();
+    muse_ui_open_chat_sessions();
+}
+#endif
+
 static void build_hatch_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
@@ -1715,6 +1784,9 @@ static void build_hatch_page(lv_obj_t *tile)
     s_link_reset_armed_us = 0;
     s_link_status = note(list, "");
     s_hatch_status = note(list, "");
+#if CONFIG_MUSE_CHAT_SESSIONS
+    row(list, NULL, "Session", &s_hatch_session, on_hatch_session, NULL);
+#endif
     row(list, NULL, "Server", &s_hatch_host, on_hatch_host, NULL);
     row(list, NULL, "VM ID", &s_hatch_vm, on_hatch_vm, NULL);
     row(list, NULL, "Device token", &s_hatch_token, on_hatch_token, NULL);
@@ -1742,6 +1814,13 @@ static void tick_hatch(void)
     set_text(s_hatch_status, buf);
     muse_theme_set_style_text_color(s_hatch_status, lv_color_hex(h.state == MUSE_HATCH_REACHABLE ? COLOR_OK :
                                                              h.state == MUSE_HATCH_UNREACHABLE ? COLOR_WARN : COLOR_DIM), 0);
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (s_hatch_session) {
+        char lbl[MUSE_CHAT_LABEL_MAX + 1];
+        muse_chat_session_label_get(lbl);
+        set_text(s_hatch_session, lbl[0] ? lbl : "Main");
+    }
+#endif
 
     char host[MUSE_HOST_MAX + 1], vm[MUSE_VM_MAX + 1];
     muse_settings_hatch_host(host);

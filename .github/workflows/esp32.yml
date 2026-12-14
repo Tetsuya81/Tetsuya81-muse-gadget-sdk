@@ -16,6 +16,11 @@ name: ESP32 firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      all_boards:
+        description: Build every board, not only the M5Stack StopWatch ones
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -31,6 +36,10 @@ env:
   IDF_COMMIT: 76f5dedd9950a3012fee8fb7d5586df21fc67802
   IDF_IMAGE: espressif/idf
   IDF_IMAGE_DIGEST: sha256:54278f2c01e6e759502e2f04c9103589c17528923426f4d63193490c7a08f555
+  # The boards the build jobs build: those whose name starts with this.
+  # Empty builds every board in the Plan job's list. A manual run with
+  # "all_boards" ticked builds them all.
+  BOARD_FILTER: ${{ !inputs.all_boards && 'muse-m5stack-stopwatch' || '' }}
 
 # PRs cancel superseded runs; main queues them so a web flasher deploy
 # always finishes.
@@ -483,6 +492,20 @@ jobs:
             target: esp32s3
             overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-lilygo-t-embed-cc1101"
           BOARDS
+          # Keep only the boards BOARD_FILTER names. Groups keep their names,
+          # so each group's ccache still matches.
+          if [ -n "$BOARD_FILTER" ]; then
+            jq -c --arg p "$BOARD_FILTER" '
+              .include |= (map(.boards |= map(select(.board | startswith($p))))
+                           | map(select(.boards | length > 0))
+                           | map(.names = ([.boards[].board] | join(" "))))
+            ' /tmp/matrix.json > /tmp/matrix.filtered.json
+            mv /tmp/matrix.filtered.json /tmp/matrix.json
+            jq -e '.include | length > 0' /tmp/matrix.json > /dev/null || {
+              echo "::error::No board name starts with $BOARD_FILTER"
+              exit 1
+            }
+          fi
           echo "matrix=$(cat /tmp/matrix.json)" >> "$GITHUB_OUTPUT"
           targets=$(jq -r '[.include[].boards[].target] | unique | join(",")' /tmp/matrix.json)
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
@@ -558,7 +581,7 @@ jobs:
       # Only runs on main (a push or a dispatch) save the install, as with
       # ccache below, and only one group's job (they all install the same).
       - name: Save ESP-IDF
-        if: github.ref == 'refs/heads/main' && matrix.group == 'g01' && steps.idf.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.group == fromJSON(needs.plan.outputs.matrix).include[0].group && steps.idf.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -622,8 +645,14 @@ jobs:
           merge-multiple: true
 
       # A listed board that the build matrix doesn't build has no manifest.
+      # With BOARD_FILTER set, the page lists only the boards that were built.
       - name: Add page
         run: |
+          if [ -n "$BOARD_FILTER" ]; then
+            jq --arg p "$BOARD_FILTER" 'map(select(.board | startswith($p)))' \
+              web-flasher/boards.json > /tmp/boards.json
+            cp /tmp/boards.json web-flasher/boards.json
+          fi
           for board in $(jq -r '.[].board' web-flasher/boards.json); do
             [ -f "site/firmware/$board/manifest.json" ] || {
               echo "::error::$board is in web-flasher/boards.json but not in the build matrix"

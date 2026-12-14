@@ -86,6 +86,9 @@
 #endif
 #include "muse_perf.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_sessions.h"
+#endif
 #if CONFIG_MUSE_UI_THEME
 #include "muse_theme.h"
 #endif
@@ -519,7 +522,9 @@ static void toggle_phone_setup(void)
  */
 static void aux_button(bool pressed, bool edge)
 {
+#if !CONFIG_MUSE_DISABLE_POWER_LONG_OFF
     static int held;
+#endif
     static bool swallow;
     static bool hinted;
     static int sleep_in;    /* ticks until a pending single press sleeps */
@@ -535,7 +540,9 @@ static void aux_button(bool pressed, bool edge)
         set_asleep(true, muse_board->aux_button);
     }
     if (edge && pressed) {
+#if !CONFIG_MUSE_DISABLE_POWER_LONG_OFF
         held = 0;
+#endif
         hinted = false;
         swallow = muse_state_asleep();
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -596,6 +603,9 @@ static void aux_button(bool pressed, bool edge)
     }
 #endif
     if (pressed && !swallow) {
+#if CONFIG_MUSE_DISABLE_POWER_LONG_OFF
+        return;   /* hold to power off disabled: a press only sleeps */
+#else
         if (!muse_board->power_off) {
             return;   /* no hold to power off: a press only sleeps */
         }
@@ -611,6 +621,7 @@ static void aux_button(bool pressed, bool edge)
             power_off();
         }
         return;
+#endif
     }
     if (edge && !pressed && !swallow) {
         if (hinted) {
@@ -1265,8 +1276,12 @@ static void dedicated_buttons(unsigned ev)
     }
     if (s_power_down && !s_power_swallow && (ev & MUSE_BTN_POWER_LONG)) {
         s_power_swallow = true;   /* no sleep on release after shutdown/failure */
+#if CONFIG_MUSE_DISABLE_POWER_LONG_OFF
+        muse_state_set_hint("Release button (power off in Settings)");
+#else
         if (s_talk_down) talk_button(MUSE_BTN_TALK_RELEASE);
         power_off();
+#endif
     }
     if (release) power_release();
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
@@ -2600,6 +2615,11 @@ static bool console_command(char *line, bool whole)
         fflush(stdout);
         return true;
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (muse_chat_sessions_console(line)) {
+        return true;
+    }
+#endif
 #if CONFIG_MUSE_VIDEO
     /* The Phone camera item, for a bench without fingers: "video" opens the
      * view (asking the phone for a stream), "video=0" closes it. */

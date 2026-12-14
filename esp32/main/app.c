@@ -5533,6 +5533,32 @@ bool app_wifi_forget(const char *ssid) {
     return wifi_known_forget(ssid);
 }
 
+bool app_wifi_select_saved(const char *ssid) {
+    wifi_known_list_t *list = malloc(sizeof(*list));
+    if (!list) return false;
+    int count = wifi_known_load(list);
+    int k = count > 0 ? find_saved_network(list, ssid) : -1;
+    // One this build can't join would only drop the network in use.
+    const wifi_known_net_t *net = k >= 0 && wifi_mgr_joins(list->nets[k].auth) ? &list->nets[k] : NULL;
+    // Moving it first can push the last network out of the list's NVS value;
+    // then the list goes back as it was and the choice is refused.
+    wifi_known_list_t *before = net ? wifi_known_snapshot() : NULL;
+    bool ok = before && wifi_known_remember(net->ssid, net->password, net->auth, net->hidden ? 1 : 0);
+    if (ok && wifi_known_load(list) != count) {
+        ESP_LOGW(TAG, "choosing that network would forget another; not chosen");
+        ok = false;
+        (void)wifi_known_put_back(before);
+        before = NULL;
+    }
+    wifi_known_drop(before);
+    // Then the trial ends, or its revert would undo the choice; until then a
+    // failure leaves the trial able to restore what came before.
+    ok = ok && wifi_known_trial_end();
+    wifi_known_wipe(list);
+    free(list);
+    return ok;
+}
+
 #define MUSE_VM_RETRY_MIN_US (5LL * 1000 * 1000)
 #define MUSE_VM_RETRY_MAX_US (60LL * 1000 * 1000)
 

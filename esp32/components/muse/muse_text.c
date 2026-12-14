@@ -245,7 +245,8 @@ muse_text_cjk_t muse_text_cjk(const char *s)
                || (cp >= 0x2E80 && cp <= 0x9FFF)   /* radicals, punctuation, kana, ideographs */
                || (cp >= 0xAC00 && cp <= 0xD7AF)   /* Hangul syllables */
                || (cp >= 0xF900 && cp <= 0xFAFF)   /* compatibility ideographs */
-               || (cp >= 0xFF00 && cp <= 0xFFEF);  /* fullwidth forms */
+               || (cp >= 0xFF00 && cp <= 0xFFEF)   /* fullwidth forms */
+               || (cp >= 0x20000 && cp <= 0x2A6DF); /* CJK Unified Ideographs Extension B (e.g. U+20B9F) */
     return cjk ? MUSE_TEXT_CJK : MUSE_TEXT_NOT_CJK;
 }
 

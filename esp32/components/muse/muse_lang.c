@@ -432,7 +432,14 @@ static const muse_lang_entry_t MENU[] = {
     { "Other network", "Outra rede" },
     { "Network name", "Nome da rede" },
     { "Saved networks", "Redes salvas" },
-    { "Tap to forget", "Toque para esquecer" },
+    { "Tap again to forget", "Toque de novo para esquecer" },
+    { "Forget network", "Esquecer rede" },
+    { "Connect", "Conectar" },
+    { "Change password", "Alterar senha" },
+    { "Can't switch to it", "Não dá para mudar para ela" },
+    { "Hidden network", "Rede oculta" },
+    { "Direct", "Direto" },
+    { "Invalid", "Inválido" },
     { "Hidden", "Oculta" },
     { "saved", "salva" },
     { "secured", "protegida" },
@@ -444,7 +451,7 @@ static const muse_lang_entry_t MENU[] = {
     { LV_SYMBOL_REFRESH "  Scan for networks", LV_SYMBOL_REFRESH "  Procurar redes" },
     { "Other network...", "Outra rede..." },
     { "MAC address", "Endereço MAC" },
-    { "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.", "O Muse lembra até 8 redes e entra na de sinal mais forte. Toque duas vezes numa rede salva para esquecê-la." },
+    { "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one to join it, set its proxy or forget it.", "O Muse lembra até 8 redes e entra na de sinal mais forte. Toque numa rede salva para entrar nela, configurar o proxy ou esquecê-la." },
     { "Wi-Fi is off", "Wi-Fi desligado" },
     { "No saved networks. Scan and pick one.", "Nenhuma rede salva. Procure e escolha uma." },
     { "Joining %s\n%s", "Entrando em %s\n%s" },
@@ -453,7 +460,7 @@ static const muse_lang_entry_t MENU[] = {
     { "No saved network nearby\nLooking again within a minute", "Nenhuma rede salva por perto\nProcurando de novo em até 1 minuto" },
     { "Couldn't join %s\n%s", "Não deu para entrar em %s\n%s" },
     { "Scanning...", "Procurando..." },
-    { "PROXY", "PROXY" },
+    { "NETWORK", "REDE" },
     { "Configure Proxy", "Configurar proxy" },
     { "Port", "Porta" },
     { "Username", "Usuário" },
@@ -625,7 +632,10 @@ const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
 LV_FONT_DECLARE(muse_font_latin_16)
 #endif
 
-#if CONFIG_MUSE_CJK_FONT_NOTO
+#if CONFIG_MUSE_CJK_FONT_NOTO_JP
+LV_FONT_DECLARE(muse_font_cjk_noto_jp_16)
+#define LABEL_CJK_FONT muse_font_cjk_noto_jp_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define LABEL_CJK_FONT muse_font_cjk_noto_16
 #elif CONFIG_MUSE_CJK_FONT

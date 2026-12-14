@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+> [!NOTE]
+> This is a modified copy of
+> [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk)
+> for the M5Stack StopWatch, not the official repository. The changes are a
+> Japanese caption font, safer power and volume controls, saved Wi-Fi
+> switching and Muse side-chat sessions; see
+> [`docs/stopwatch-custom.md`](docs/stopwatch-custom.md). CI builds only the
+> M5Stack StopWatch firmware unless a manual run asks for every board.
+
 # Muse Gadgets
 
 <p align="center">
@@ -103,7 +112,7 @@ upstream licenses:
 | TensorFlow Lite Micro's microfrontend, for the opt-in wake word (registry component, not vendored) | [esphome/esp-micro-speech-features](https://github.com/esphome-libs/esp-micro-speech-features) | Apache-2.0 (TensorFlow Authors, Kevin Ahrendt); its kissfft files BSD-3-Clause (Mark Borgerding) |
 | [`esp32/components/muse_wakeword/models/hey_muse.pte`](esp32/components/muse_wakeword/models) | Trained for this SDK on public-domain, CC0 and CC BY data | Training data credits, as CC BY requires, in [`ATTRIBUTION.md`](esp32/components/muse_wakeword/models/ATTRIBUTION.md) |
 | [`esp32/main/pixel_font.c`](esp32/main/pixel_font.c) | Adafruit GFX `glcdfont.c` | BSD-2-Clause, in the file header |
-| [`esp32/components/muse/fonts/`](esp32/components/muse/fonts) | GNU Unifont 16.0.04, Noto Sans SC, Montserrat Medium via LVGL, and Montserrat SemiBold, subsets (see its README) | SIL Open Font License 1.1 (Unifont also GPL-2.0+ with the font embedding exception) |
+| [`esp32/components/muse/fonts/`](esp32/components/muse/fonts) | GNU Unifont 16.0.04, Noto Sans SC, Noto Sans JP, Montserrat Medium via LVGL, and Montserrat SemiBold, subsets (see its README) | SIL Open Font License 1.1 (Unifont also GPL-2.0+ with the font embedding exception) |
 | [`card_font.h`](esp32/main/boards/olighker-esp32-aio-01-epd420-4c-muse/card_font.h) | Montserrat Regular, subset for the OLIGHKER status screen | SIL Open Font License 1.1, see [`montserrat-ofl.txt`](esp32/licenses/montserrat-ofl.txt) |
 | [`epd420_cjk.bin`](esp32/main/boards/olighker-esp32-aio-01-epd420-4c-muse/epd420_cjk.bin) | Noto Sans SC, subset for the OLIGHKER status screen | SIL Open Font License 1.1, see [`LICENSE-noto-sans-sc.txt`](esp32/licenses/LICENSE-noto-sans-sc.txt) |
 | [`esp32/components/muse/fonts/muse_font_emoji_16.c`](esp32/components/muse/fonts/muse_font_emoji_16.c) | [Twemoji](https://github.com/jdecked/twemoji) v16.0.1 graphics, 190 of them scaled to 16 px (see [`README.md`](esp32/components/muse/fonts/README.md)) | CC-BY 4.0, see [`LICENSE-twemoji.txt`](esp32/components/muse/fonts/LICENSE-twemoji.txt) |

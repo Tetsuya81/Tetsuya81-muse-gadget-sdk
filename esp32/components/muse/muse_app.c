@@ -53,6 +53,11 @@
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #include "muse_review.h"
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_log.h"
+#include "muse_chat_session_ext.h"
+#include "muse_chat_sessions.h"
+#endif
 
 static const char *TAG = "muse";
 
@@ -113,6 +118,10 @@ void muse_account_forget(void)
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     muse_review_forget();        /* nor does its latest reply show */
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_log_forget();
+    muse_chat_sessions_forget();
+#endif
 }
 
 const muse_board_t *muse_board;
@@ -139,6 +148,11 @@ void muse_app_run(const muse_board_t *board)
 #else
     ESP_ERROR_CHECK(muse_review_init());
 #endif
+#endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (muse_chat_sessions_init() != ESP_OK) ESP_LOGW(TAG, "chat session store unavailable");
+    muse_chat_sessions_set_listener(muse_chat_session_changed);
+    if (muse_chat_log_init() != ESP_OK) ESP_LOGW(TAG, "chat log storage unavailable");
 #endif
     muse_battery_init();
     muse_battery_set_shutdown_mv(board->battery_shutdown_mv);   /* low-battery shutdown */

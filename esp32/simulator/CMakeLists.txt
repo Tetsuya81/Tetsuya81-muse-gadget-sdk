@@ -654,7 +654,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_settings_avatar_240 COMMAND muse_settings_avatar_test 240 240 1 1.28 avatar)
     set_tests_properties(muse_settings_avatar_466 muse_settings_avatar_240 PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0:halt_on_error=1")
-    foreach(scenario other secure saved back)
+    foreach(scenario other secure saved network back)
         add_test(NAME muse_settings_xiao_${scenario}
                  COMMAND muse_settings_text_test 172 320 0 1.47 ${scenario})
     endforeach()

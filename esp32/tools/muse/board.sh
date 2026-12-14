@@ -42,6 +42,7 @@
 set -uo pipefail
 umask 077   # build outputs, logs and images hold the SDK token: private
 cmd=${1:?build|flash|dir}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
+case $cmd in build|flash|dir) ;; *) echo "unknown command $cmd (expected build|flash|dir)" >&2; exit 2 ;; esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
 case $board in
     s3)      profile=waveshare-s3-175c;    target=esp32s3 ;;
@@ -147,6 +148,10 @@ else
     B=build-muse-$profile${gadget:+-gadget}
 fi
 defaults="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-$profile${gadget:+;devices/sdkconfig.muse-$profile-gadget}${extra:+;devices/sdkconfig.muse-$extra}"
+# Load board-specific custom overlay in its own build dir to isolate it from stock builds.
+if [ -f "devices/sdkconfig.custom-$profile" ]; then
+    B=$B-custom; defaults="$defaults;devices/sdkconfig.custom-$profile"
+fi
 # A board's own settings for one extra profile, when it has them
 # (devices/sdkconfig.muse-sensecap-watcher-video-ble: watcher-video only).
 [ -n "${extra:-}" ] && [ -f "devices/sdkconfig.muse-$profile-$extra" ] && defaults="$defaults;devices/sdkconfig.muse-$profile-$extra"

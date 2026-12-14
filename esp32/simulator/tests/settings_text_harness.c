@@ -34,7 +34,12 @@ static bool sweep;
 static muse_board_t test_board;
 const muse_board_t *muse_board = &test_board;
 static char saved_ssid[MUSE_SSID_MAX + 1], saved_pass[MUSE_PASS_MAX + 1];
-static unsigned saves;
+static unsigned saves, joins, forgets;
+static int proxy_state;   /* what the keeper says of the last proxy save: 1 pending, 0 saved, -2 failed */
+static bool select_refused;   /* the network was forgotten since the list was drawn */
+static char joined_ssid[MUSE_SSID_MAX + 1];
+static bool joined_wifi;   /* muse_wifi_status: connected to joined_ssid */
+static muse_wifi_state_t wifi_state = MUSE_WIFI_OFF;   /* muse_wifi_status otherwise */
 static int volume_setting = 70;
 #if CONFIG_MUSE_UI_THEME
 static muse_theme_mode_t theme_setting;
@@ -66,8 +71,21 @@ void muse_input_request_power_off(void) { abort(); }
 void muse_input_request_restart(void) { abort(); }
 void muse_link_reset_setup(void) { abort(); }
 bool muse_link_sdk_token_set(const char *s) { (void)s; abort(); }
-int muse_link_wifi_proxy_get(const char *s, network_proxy_config_t *p) { (void)s; (void)p; abort(); }
-bool muse_link_wifi_proxy_set(const char *s, const network_proxy_config_t *p) { (void)s; (void)p; abort(); }
+int muse_link_wifi_proxy_get(const char *s, network_proxy_config_t *p)
+{
+    (void)s;
+    memset(p, 0, sizeof(*p));
+    p->type = NETWORK_PROXY_SOCKS5;   /* the longest label */
+    return proxy_state;
+}
+bool muse_link_wifi_proxy_set(const char *s, const network_proxy_config_t *p)
+{
+    (void)s;
+    assert(p->type == NETWORK_PROXY_OFF && !p->host[0]);   /* only Off is saved here */
+    assert(proxy_state != 1);   /* never while a save is pending */
+    proxy_state = 1;
+    return true;
+}
 bool network_proxy_valid(const network_proxy_config_t *p) { (void)p; abort(); }
 void network_proxy_wipe(void *data, unsigned len) { memset(data, 0, len); }
 bool muse_settings_ble_on(void) { SWEEP_ONLY(); return true; }
@@ -91,7 +109,11 @@ void muse_settings_set_text_size(int v) { (void)v; abort(); }
 bool muse_settings_speaker_on(void) { return true; }
 int muse_settings_volume(void) { return volume_setting; }
 bool muse_settings_wifi_on(void) { return false; }
-void muse_wifi_status(muse_wifi_status_t *out) { *out = (muse_wifi_status_t){.state=MUSE_WIFI_OFF}; }
+void muse_wifi_status(muse_wifi_status_t *out)
+{
+    *out = (muse_wifi_status_t){.state = joined_wifi ? MUSE_WIFI_CONNECTED : wifi_state};
+    strlcpy(out->ssid, joined_ssid, sizeof(out->ssid));
+}
 void muse_ble_status(muse_ble_status_t *out) { *out = (muse_ble_status_t){.state=MUSE_BLE_OFF}; }
 void muse_hatch_status(muse_hatch_status_t *out) { *out = (muse_hatch_status_t){0}; }
 const char *muse_hatch_state_name(muse_hatch_state_t state) { (void)state; return "Offline"; }
@@ -105,7 +127,14 @@ muse_power_t muse_state_power(void) { return (muse_power_t){.battery_pct=-1}; }
 void muse_battery_read(muse_battery_t *out) { *out = (muse_battery_t){0}; }
 bool muse_battery_drain(const muse_battery_t *b, int *rate, int *hours) { (void)b; (void)rate; (void)hours; return false; }
 void muse_wifi_apply(void) { abort(); }
-void muse_wifi_forget(const char *ssid) { (void)ssid; abort(); }
+void muse_wifi_forget(const char *ssid) { assert(!strcmp(ssid, s_saved[0].ssid)); forgets++; }
+bool muse_wifi_connect_saved(const char *ssid)
+{
+    if (select_refused) return false;
+    strlcpy(joined_ssid, ssid, sizeof(joined_ssid));
+    joins++;
+    return true;
+}
 int muse_wifi_saved(muse_wifi_saved_t *out, int max)
 {
     SWEEP_ONLY();
@@ -664,11 +693,90 @@ int main(int argc, char **argv)
         lv_obj_t *ap = lv_button_create(s_wifi);
         lv_obj_add_event_cb(ap, on_wifi_ap, LV_EVENT_CLICKED, (void *)(intptr_t)0);
         lv_obj_send_event(ap, LV_EVENT_CLICKED, NULL);
+        if (!strcmp(scenario, "saved")) {   /* joins as saved: no password asked, nothing saved over it */
+            assert(s_current == s_wifi && saves == 0 && joins == 1 && !strcmp(joined_ssid, s_aps[0].ssid));
+            /* Forgotten since the list was drawn: no password asked, not saved again. */
+            select_refused = true;
+            lv_obj_send_event(ap, LV_EVENT_CLICKED, NULL);
+            assert(s_current == s_wifi && saves == 0 && joins == 1);
+            return 0;
+        }
         check_entry();
         assert(lv_textarea_get_password_mode(s_text_ta));
         enter_digit();
         key(14);
         assert(saves == 1 && !strcmp(saved_ssid, s_aps[0].ssid) && !strcmp(saved_pass, "2"));
+    } else if (!strcmp(scenario, "network")) {
+        /* A saved network's page: Connect joins it as saved, Forget takes two taps, Off keeps the proxy fields. */
+        s_saved_n = 1;
+        strlcpy(s_saved[0].ssid, "relay", sizeof(s_saved[0].ssid));
+        lv_obj_t *row = lv_button_create(s_wifi);
+        lv_obj_add_event_cb(row, on_wifi_proxy, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+        lv_obj_send_event(row, LV_EVENT_CLICKED, NULL);
+        assert(s_current == s_proxy && !strcmp(page_title(s_proxy), "NETWORK"));
+        assert(lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN));   /* Wi-Fi off, before any tick */
+        s_proxy_edit = (network_proxy_config_t){.type = NETWORK_PROXY_SOCKS5, .host = "relay.example", .port = 1080};
+        on_proxy_mode(NULL);
+        on_proxy_mode(NULL);
+        assert(s_proxy_edit.type == NETWORK_PROXY_HTTP && !strcmp(s_proxy_edit.host, "relay.example") && s_proxy_edit.port == 1080);
+        /* Off saved: the fields stay until the keeper says it's saved, and stay if it couldn't. */
+        on_proxy_mode(NULL);
+        on_proxy_mode(NULL);
+        on_proxy_save(NULL);
+        tick_proxy();
+        assert(s_proxy_edit.type == NETWORK_PROXY_OFF && !strcmp(s_proxy_edit.host, "relay.example"));
+        proxy_state = -2;
+        tick_proxy();
+        assert(!strcmp(s_proxy_edit.host, "relay.example") && !strcmp(lv_label_get_text(s_proxy_status), "Save failed; try again"));
+        on_proxy_save(NULL);
+        on_proxy_mode(NULL);   /* HTTP again before it's saved: the fields stay */
+        proxy_state = 0;
+        tick_proxy();
+        assert(s_proxy_edit.type == NETWORK_PROXY_HTTP && !strcmp(s_proxy_edit.host, "relay.example"));
+        on_proxy_mode(NULL);
+        on_proxy_mode(NULL);
+        on_proxy_save(NULL);   /* a field edited before Off lands stays too */
+        proxy_host_done("other.example");
+        proxy_state = 0;
+        tick_proxy();
+        assert(!strcmp(s_proxy_edit.host, "other.example"));
+        on_proxy_save(NULL);
+        on_proxy_save(NULL);   /* a second tap waits for the first's result */
+        assert(proxy_state == 1 && s_proxy_saving);
+        proxy_state = 0;
+        tick_proxy();
+        assert(!s_proxy_edit.host[0] && s_proxy_edit.port == 0 && !strcmp(lv_label_get_text(s_proxy_status), "Saved"));
+        s_proxy_edit = (network_proxy_config_t){.type = NETWORK_PROXY_HTTP, .host = "relay.example", .port = 1080};
+        /* Change password: back to Wi-Fi after, the page and its proxy draft gone. */
+        on_net_password(NULL);
+        assert(s_current == s_text && !s_proxy && s_proxy_edit.type == NETWORK_PROXY_OFF && !s_proxy_edit.host[0]);
+        enter_digit();
+        key(14);
+        assert(saves == 1 && !strcmp(saved_ssid, "relay") && !strcmp(saved_pass, "2") && s_current == s_wifi);
+        lv_tick_inc(1);
+        lv_timer_handler();
+        saves = 0;
+        lv_obj_send_event(row, LV_EVENT_CLICKED, NULL);
+        assert(s_current == s_proxy);
+        lv_obj_send_event(lv_obj_get_parent(s_net_forget_lbl), LV_EVENT_CLICKED, NULL);
+        assert(forgets == 0 && s_current == s_proxy && !strcmp(lv_label_get_text(s_net_forget_lbl), "Tap again to forget"));
+        tick_proxy();
+        assert(lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN));   /* Wi-Fi off: nothing to join with */
+        wifi_state = MUSE_WIFI_NOT_NEARBY;
+        tick_proxy();
+        assert(!lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN));
+        lv_obj_send_event(s_net_connect, LV_EVENT_CLICKED, NULL);
+        assert(joins == 1 && !strcmp(joined_ssid, "relay") && saves == 0 && s_current == s_wifi);
+        lv_tick_inc(1);
+        lv_timer_handler();
+        joined_wifi = true;
+        lv_obj_send_event(row, LV_EVENT_CLICKED, NULL);
+        tick_proxy();
+        assert(lv_obj_has_flag(s_net_connect, LV_OBJ_FLAG_HIDDEN));   /* already on it */
+        lv_obj_t *forget = lv_obj_get_parent(s_net_forget_lbl);
+        lv_obj_send_event(forget, LV_EVENT_CLICKED, NULL);
+        lv_obj_send_event(forget, LV_EVENT_CLICKED, NULL);
+        assert(forgets == 1 && s_current == s_wifi);
     } else if (!strcmp(scenario, "back")) {
         on_wifi_other(NULL);
         check_entry();

@@ -62,6 +62,7 @@ class MuseWifiKeeper(unittest.TestCase):
 #define KEEP_RELOAD 8
 #define KEEP_WIFI 16
 #define KEEP_PROXY 32
+#define KEEP_SELECT 64
 #define STACK_MONITOR_INIT 0
 #define BIT_CONNECTED 1
 #define BIT_GOT_IP 2
@@ -77,12 +78,18 @@ static bool wifi_on, connected, timer_pending, gate_busy;
 static bool s_away, s_nap, s_chosen, s_joining, s_linked, s_editing;
 static char s_ssid[33];
 static TimerHandle_t s_reconnect_timer = (void *)1;
-static int disconnects, connects, joins;
+static int disconnects, connects, joins, selects;
+static bool joined_first;
+static int join_failures, first_joins;   /* joins to fail; joins of the chosen network */
+static const char *join_failure = "not_found";   /* why a failed join failed */
+static const char *wifi_mgr_last_join_failure(void) { return join_failure; }
+static uint32_t kicked;
 static jmp_buf tick_end;
 typedef struct {
-    bool on, saved, connected, timer, nap, busy;
+    bool on, saved, connected, timer, nap, busy, select;
+    const char *ap;   /* the network connected to (default: Office) */
 } tick_t;
-static tick_t ticks[4];
+static tick_t ticks[5];
 static unsigned nticks, at;
 
 static void xEventGroupWaitBits(int a, int b, int c, int d, int e) {
@@ -101,7 +108,9 @@ static bool wifi_mgr_is_connected(void) { return connected; }
 static int xTimerStop(TimerHandle_t t, int w) {
     (void)t; (void)w; timer_pending = false; return 1;
 }
-static void esp_wifi_disconnect(void) { disconnects++; connected = false; }
+static bool gate_held;
+static int gated_disconnects;   /* made while a setup operation couldn't start */
+static void esp_wifi_disconnect(void) { disconnects++; gated_disconnects += gate_held; connected = false; }
 static void xEventGroupClearBits(int a, int b) { (void)a; (void)b; }
 static void esp_wifi_connect(void) { connects++; }
 ''' + function_source(wifi, "void wifi_mgr_disconnect(") + "\n" + function_source(
@@ -114,9 +123,12 @@ static bool app_wifi_nap(void) {
 static bool muse_state_asleep(void) { return false; }
 static int64_t esp_timer_get_time(void) { return (at + 10LL) * 1000000; }
 static app_wifi_join_t app_wifi_join_saved(int timeout, bool first) {
-    (void)timeout; (void)first;
+    (void)timeout;
     if (gate_busy) return APP_WIFI_BUSY;
     joins++;
+    joined_first = first;
+    first_joins += first;
+    if (join_failures) { join_failures--; return APP_WIFI_FAILED; }
     // join_saved_networks cancels wifi_mgr's reconnects before scanning.
     wifi_mgr_disconnect();
     connected = true;
@@ -127,11 +139,12 @@ typedef struct { unsigned char ssid[33]; } wifi_ap_record_t;
 #define ESP_OK 0
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
-static int s_lock, s_proxy_result, s_saved_count = 1;
+static int s_lock, s_proxy_result, s_saved_count = 2;
 static bool s_proxy_pending, proxy_write_ok = true, proxy_read_ok = true;
 static char s_proxy_ssid[33] = "Office", ap_ssid[33] = "Office";
 static network_proxy_config_t s_proxy_next = {2}, active_proxy;
-static struct { char ssid[33]; network_proxy_config_t proxy; bool hidden, forgotten; } s_saved[1] = {{"Office", {0}, false, false}};
+typedef struct { char ssid[33]; network_proxy_config_t proxy; bool hidden, forgotten; } saved_net_t;
+static saved_net_t s_saved[2] = {{"Office", {0}, false, false}, {"Home", {0}, false, false}};
 static bool wifi_known_set_proxy(const char *ssid, const network_proxy_config_t *p) { (void)ssid; (void)p; return proxy_write_ok; }
 static bool wifi_known_get_proxy(const char *ssid, network_proxy_config_t *p) { (void)ssid; *p = s_proxy_next; return proxy_read_ok; }
 static int trial_ends;   /* a person's proxy change ends a Wi-Fi trial (wifi_known.h) */
@@ -143,26 +156,34 @@ static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) { strcpy((char *)ap->s
 static void set_fail(const char *s) { (void)s; }
 #undef strlcpy
 #define strlcpy(d, s, n) ((size_t)snprintf((d), (n), "%s", (s)))
-#define MUSE_WIFI_SAVED_MAX 1
+#define MUSE_WIFI_SAVED_MAX 2
 #define MUSE_SSID_MAX 32
 #define MUSE_PASS_MAX 64
 static char s_pass[MUSE_PASS_MAX + 1];
 static unsigned s_edit_setup_gen, setup_gen;
 static int creds_saves, forgets;
-static bool gate_held;
 static bool app_setup_gate_try(void) { if (gate_busy || gate_held) return false; return gate_held = true; }
 static void app_setup_gate_give(void) { assert(gate_held); gate_held = false; }
 static unsigned app_setup_generation(void) { return setup_gen; }
 static void app_wifi_set_credentials(const char *ssid, const char *pass, bool hidden) { (void)ssid; (void)pass; (void)hidden; creds_saves++; }
 static bool app_wifi_forget(const char *ssid) { (void)ssid; forgets++; return true; }
+static bool s_creds_pending;
+static char s_select[MUSE_SSID_MAX + 1], s_select_queued[MUSE_SSID_MAX + 1] = "Home";
+static bool select_ok = true;
+static bool app_wifi_select_saved(const char *ssid) { assert(gate_held && !strcmp(ssid, s_select_queued)); selects++; return select_ok; }
 static bool wifi_mgr_cached_scan_has(const char *ssid) { (void)ssid; return false; }
 static void stack_monitor_poll(stack_monitor_t *s) { (void)s; }
+static char s_fail[40];
+static void keeper_kick(uint32_t bits) { kicked |= bits; }
+''' + function_source(glue, "static bool op_wifi_select(") + r'''
 static void apply_tick(void) {
     tick_t *t = &ticks[at];
     wifi_on = t->on; s_ssid[0] = t->saved ? 's' : '\0';
     connected = t->connected; timer_pending = t->timer;
     s_nap = t->nap; gate_busy = t->busy;
     s_keep_connected = t->timer || t->connected;
+    strcpy(ap_ssid, t->ap ? t->ap : "Office");
+    if (t->select) assert(op_wifi_select(s_select_queued));   /* Connect tapped */
 }
 static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
     (void)a; (void)b; (void)wait;
@@ -172,8 +193,9 @@ static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
         reconnect_timer_cb(s_reconnect_timer);
     }
     if (++at == nticks) longjmp(tick_end, 1);
+    kicked = 0;
     apply_tick();
-    *pending = KEEP_WIFI;
+    *pending = KEEP_WIFI | kicked;
 }
 ''' + constants + function_source(glue, "static bool save_saved(") + function_source(glue, "static void save_proxy(") + function_source(glue, "static void keeper_task(") + r'''
 static void run(void) {
@@ -259,26 +281,128 @@ int main(int argc, char **argv) {
         break;
     }
     case 12: { // Wi-Fi changes made before the pairing changed hands are dropped, under the gate.
-        s_editing = true; s_edit_setup_gen = 1; setup_gen = 2; s_saved[0].forgotten = true; strcpy(s_ssid, "Home");
+        s_editing = s_creds_pending = true; s_edit_setup_gen = 1; setup_gen = 2; s_saved[0].forgotten = true; strcpy(s_ssid, "Home");
         int64_t next = 99;
-        assert(save_saved(KEEP_SAVE | KEEP_FORGET, &next));
+        assert(save_saved(&next));
         assert(creds_saves == 0 && forgets == 0 && !gate_held && !s_editing && next == 99);
         break;
     }
     case 13: { // A busy gate writes nothing; the changes stay pending for the next pass.
-        s_editing = true; gate_busy = true; strcpy(s_ssid, "Home");
+        s_editing = s_creds_pending = true; gate_busy = true; strcpy(s_ssid, "Home");
         int64_t next = 99;
-        assert(!save_saved(KEEP_SAVE, &next));
-        assert(creds_saves == 0 && s_editing);
+        assert(!save_saved(&next));
+        assert(creds_saves == 0 && s_editing && s_creds_pending);
         break;
     }
     case 14: { // Changes made under the current setup are written.
-        s_editing = true; s_edit_setup_gen = setup_gen = 3; s_saved[0].forgotten = true; strcpy(s_ssid, "Home");
+        s_editing = s_creds_pending = true; s_edit_setup_gen = setup_gen = 3; s_saved[0].forgotten = true; strcpy(s_ssid, "Home");
         int64_t next = 99;
-        assert(save_saved(KEEP_SAVE | KEEP_FORGET, &next));
+        assert(save_saved(&next));
         assert(creds_saves == 1 && forgets == 1 && !gate_held && !s_editing);
         break;
     }
+    case 15: // Choosing another saved network leaves the one in use and joins the chosen one first.
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .connected = true, .ap = "Home" };
+        nticks = 3; run();
+        assert(selects == 1 && !s_select[0] && !s_editing && !gate_held);
+        assert(disconnects >= 1 && gated_disconnects == 1 && joins == 1 && joined_first && connected);
+        break;
+    case 16: // The gate busy: the connection in use stays until the choice is saved.
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .busy = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .connected = true, .busy = true };
+        nticks = 3; run();
+        assert(selects == 0 && disconnects == 0 && joins == 0 && !strcmp(s_select, "Home"));
+        break;
+    case 17: // A choice that couldn't be saved leaves the connection alone.
+        select_ok = false;
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .connected = true };
+        nticks = 3; run();
+        assert(selects == 1 && disconnects == 0 && joins == 0 && !s_chosen);
+        break;
+    case 18: // Choosing the network in use doesn't drop it.
+        strcpy(s_select_queued, "Office");
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .connected = true };
+        nticks = 3; run();
+        assert(selects == 1 && disconnects == 0 && joins == 0 && !s_chosen);
+        break;
+    case 19: { // A choice queued while the keeper woke for something else is saved, not dropped.
+        strcpy(s_select, "Home");
+        int64_t next = 99;
+        assert(save_saved(&next));
+        assert(selects == 1 && !s_select[0] && s_chosen && creds_saves == 0);
+        assert(save_saved(&next));   /* the choice's own wake: nothing left */
+        assert(selects == 1);
+        break;
+    }
+    case 20: { // A password queued while the keeper woke for a choice is saved in the same pass.
+        strcpy(s_select, "Home"); s_creds_pending = true; strcpy(s_ssid, "Home");
+        int64_t next = 99;
+        assert(save_saved(&next));
+        assert(creds_saves == 1 && selects == 1 && !s_creds_pending);
+        break;
+    }
+    case 21: // A chosen network missed once (a hotspot's changed BSSID) is tried again by name, not the nearest.
+        join_failures = 1;
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true };
+        ticks[3] = (tick_t){ .on = true, .saved = true, .connected = true, .ap = "Home" };
+        nticks = 4; run();
+        assert(joins == 2 && first_joins == 2 && connected);
+        break;
+    case 22: { // A choice forgotten before the keeper wrote it isn't joined.
+        strcpy(s_saved[0].ssid, "Home"); s_saved[0].forgotten = true;
+        strcpy(s_select, "Home"); connected = true;
+        int64_t next = 99;
+        assert(save_saved(&next));
+        assert(selects == 0 && forgets == 1 && disconnects == 0 && !s_chosen && next == 99);
+        break;
+    }
+    case 23: // A chosen network refused for another reason (a wrong password) isn't tried again at once.
+        join_failures = 1; join_failure = "wrong_password";
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = ticks[3] = (tick_t){ .on = true, .saved = true };
+        nticks = 4; run();
+        assert(first_joins == 1);
+        break;
+    case 24: // A new choice made before the last one's retry gets its own retry.
+        join_failures = 2;
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .select = true };
+        ticks[3] = (tick_t){ .on = true, .saved = true };
+        nticks = 4; run();
+        assert(first_joins == 3 && connected);
+        break;
+    case 25: { // A reconnect to the old network still under way is stopped once the choice is saved.
+        strcpy(s_select, "Home"); timer_pending = true;
+        int64_t next = 99;
+        assert(save_saved(&next));
+        assert(!timer_pending && gated_disconnects == 1 && s_chosen && next == 0);
+        break;
+    }
+    case 27: // A network that isn't saved (or was forgotten) isn't chosen.
+        s_saved[1].forgotten = true;
+        assert(!op_wifi_select("Home") && !op_wifi_select("Cafe"));
+        assert(!kicked && !s_select[0] && !s_editing);
+        break;
+    case 26: // A retry put off by a busy radio is still the one retry.
+        join_failures = 2;
+        ticks[0] = (tick_t){ .on = true, .saved = true, .connected = true };
+        ticks[1] = (tick_t){ .on = true, .saved = true, .connected = true, .select = true };
+        ticks[2] = (tick_t){ .on = true, .saved = true, .busy = true };
+        ticks[3] = ticks[4] = (tick_t){ .on = true, .saved = true };
+        nticks = 5; run();
+        assert(first_joins == 2);   /* the chosen one, its retry; then the nearest */
+        break;
     default: return 2;
     }
     return 0;
@@ -338,6 +462,41 @@ int main(int argc, char **argv) {
         for case in (12, 13, 14):
             with self.subTest(case=case):
                 self.run_case(case)
+
+    def test_chosen_saved_network_replaces_the_one_in_use(self):
+        self.run_case(15)
+
+    def test_choice_keeps_the_connection_until_saved(self):
+        for case in (16, 17, 18):
+            with self.subTest(case=case):
+                self.run_case(case)
+
+    def test_choice_queued_during_another_save_is_kept(self):
+        self.run_case(19)
+
+    def test_password_queued_during_a_choice_is_kept(self):
+        self.run_case(20)
+
+    def test_chosen_network_is_retried_once_by_name(self):
+        self.run_case(21)
+
+    def test_choice_forgotten_before_it_was_written_is_not_joined(self):
+        self.run_case(22)
+
+    def test_chosen_network_retried_only_after_a_miss(self):
+        self.run_case(23)
+
+    def test_new_choice_gets_its_own_retry(self):
+        self.run_case(24)
+
+    def test_choice_stops_a_reconnect_to_the_old_network(self):
+        self.run_case(25)
+
+    def test_busy_radio_does_not_add_a_retry(self):
+        self.run_case(26)
+
+    def test_only_a_saved_network_is_chosen(self):
+        self.run_case(27)
 
 
 if __name__ == "__main__":

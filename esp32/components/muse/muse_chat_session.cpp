@@ -91,6 +91,11 @@ extern "C" {
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #include "muse_review.h"
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+#include "muse_chat_log.h"
+#include "muse_chat_session_ext.h"
+#include "muse_chat_sessions.h"
+#endif
 #if CONFIG_MUSE_RESEND_NOTES
 #include "muse_resend.h"
 #endif
@@ -134,7 +139,7 @@ static const char *TAG = "muse_chat_session";
 static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP3 buffer empty");
 #define EV_TEXT 72
 #define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_CHAT_SESSIONS
 #define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
 #else
 #define TEXT_MAX CAPTION_TEXT
@@ -182,6 +187,9 @@ enum cmd_type_t : uint8_t {
     CMD_UI_TEXT,
 #endif
     CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
+#if CONFIG_MUSE_CHAT_SESSIONS
+    CMD_SET_SESSION,
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     CMD_PHOTO,
 #endif
@@ -193,6 +201,10 @@ struct cmd_t {
     char *text;              /* CMD_TEXT: malloc'd, freed by the session task; CMD_PHOTO: its base64 */
 #if CONFIG_MUSE_PHOTO_NOTES
     size_t len = 0;          /* CMD_PHOTO: the base64's length */
+#endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    bool has_session = false;
+    char session[MUSE_CHAT_SESSION_MAX + 1] = {};
 #endif
 };
 
@@ -251,7 +263,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_HISTORY };
 
 struct stream_t {
     int64_t id;
@@ -264,7 +276,11 @@ struct stream_t {
     bool overflow;
 };
 
+#if CONFIG_MUSE_CHAT_SESSIONS
+#define MAX_STREAMS 7
+#else
 #define MAX_STREAMS 6
+#endif
 static stream_t s_streams[MAX_STREAMS];
 
 /* ---- The current turn ---- */
@@ -344,6 +360,13 @@ struct turn_t {
     char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
     size_t photo_len;
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    char session[MUSE_CHAT_SESSION_MAX + 1];
+    char *sent_text;         /* PSRAM copy of typed/dictated prompt for ACK fallback */
+    uint32_t turn_seq;       /* monotonic id across voice, text, and incoming turns */
+    bool sent_text_truncated;
+    bool sub_retried_404;    /* guards one follow-up resubscribe if 404 arrives after ACK */
+#endif
 };
 
 /*
@@ -392,6 +415,10 @@ static int16_t *s_pcm;       /* MINIMP3_MAX_SAMPLES_PER_FRAME */
 static int16_t *s_pcm16;     /* resampled output */
 static int64_t s_last_seq;
 static int64_t s_last_row_seq;   /* message rows are numbered in the chat's own order, apart from live events */
+#if CONFIG_MUSE_CHAT_SESSIONS
+static muse_chat_ext_state_t s_ext;
+static const muse_chat_ext_ops_t *ext_ops(void);
+#endif
 
 static int64_t now_us(void)
 {
@@ -1044,6 +1071,9 @@ static void disconnect(const char *why)
         shrink_line(&s);   /* not held while disconnected */
     }
     s_connected = false;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_on_disconnect(&s_ext);
+#endif
     muse_state_set_presence(MUSE_PRESENCE_UNKNOWN, nullptr);   /* not known again until the next subscribe */
 #if CONFIG_MUSE_REALTIME_VOICE
     muse_voice_call_disconnected();
@@ -1121,12 +1151,21 @@ static bool resolve_vm(char *err, size_t err_cap)
     return false;
 }
 
-static bool open_subscription(void)
+static bool open_subscription_body(const char *body)
 {
     s_last_seq = s_last_row_seq = 0;
-    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
+    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", body,
                                 true);
     return s_conn.sub_id != 0;
+}
+
+static bool open_subscription(void)
+{
+#if CONFIG_MUSE_CHAT_SESSIONS
+    return muse_chat_ext_open_sub(&s_ext, ext_ops(), nullptr);
+#else
+    return open_subscription_body("{}");
+#endif
 }
 
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
@@ -1269,6 +1308,9 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
     s_connected = true;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_on_connect(&s_ext, s_pending.active || s_pending.replies != nullptr);
+#endif
     if (!open_subscription()) {
         strlcpy(err, "Subscribe failed", err_cap);
         return false;
@@ -1294,6 +1336,9 @@ static bool ensure_connected(void)
     muse_hatch_report(MUSE_HATCH_TESTING, "Connecting...");
     char err[48] = "";
     for (int attempt = 0; attempt < 2; attempt++) {
+#if CONFIG_MUSE_CHAT_SESSIONS
+        s_ext.log_epoch = muse_chat_log_epoch();
+#endif
         if (!resolve_vm(err, sizeof(err))) {
             break;
         }
@@ -1377,6 +1422,11 @@ static void turn_finish(void)
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
     s_turn.photo = nullptr;
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    free(s_turn.sent_text);
+    s_turn.sent_text = nullptr;
+    s_turn.sent_text_truncated = false;
+#endif
 }
 
 static void turn_fail(const char *why)
@@ -1424,6 +1474,9 @@ static bool turn_start(uint32_t gen, bool text
 #if CONFIG_MUSE_BOARD_WXM_WG1200
                        , bool ui_text = false, const char *prompt_text = nullptr
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+                       , const char *session_override = nullptr
+#endif
 )
 {
     if (s_turn.phase != P_IDLE) {
@@ -1435,12 +1488,18 @@ static bool turn_start(uint32_t gen, bool text
     }
     uint8_t *chunk = s_turn.chunk, *mp3 = s_turn.mp3, *note = s_turn.note;
     char *texts = s_turn.texts;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    free(s_turn.sent_text);
+#endif
     s_turn = turn_t{};
     s_turn.chunk = chunk;
     s_turn.mp3 = mp3;
     s_turn.note = note;
     s_turn.texts = texts;
     s_turn.gen = gen;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_prepare_turn(&s_ext, session_override, s_turn.session, &s_turn.turn_seq, ext_ops(), nullptr);
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     s_turn.review = muse_review_turn();
 #endif
@@ -1483,12 +1542,26 @@ static bool turn_start(uint32_t gen, bool text
         turn_fail(muse_hatch_configured() ? "CAN'T REACH MUSE" : "MUSE NOT SET UP");
         return false;
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!muse_chat_ext_ensure_turn_sub(&s_ext, s_turn.session, s_connected, ext_ops(), nullptr)) {
+        turn_fail("CAN'T REACH MUSE");
+        return false;
+    }
+#endif
     return true;
 }
 
-static void turn_begin(uint32_t gen)
+static void turn_begin(uint32_t gen
+#if CONFIG_MUSE_CHAT_SESSIONS
+                       , const char *session_override = nullptr
+#endif
+)
 {
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!turn_start(gen, false, session_override)) {
+#else
     if (!turn_start(gen, false)) {
+#endif
         return;
     }
     if (VOICE_NOTE) {
@@ -1588,8 +1661,13 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
+#if CONFIG_MUSE_CHAT_SESSIONS
+    char head[MUSE_CHAT_EXT_NOTE_HEAD_MAX];
+    size_t head_len = muse_chat_ext_note_head(head, sizeof(head), muse_chat_node_id(), s_turn.session);
+#else
     char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
     size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+#endif
     if (!head_len) {
         return false;
     }
@@ -1716,6 +1794,16 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
     /* The gadget's node at the top level, never chat_context (muse_chat_priv.h). */
     const char *node = muse_chat_node_id();
     cJSON_AddStringToObject(body, "node_id", node ? node : "");
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (s_turn.session[0] && !cJSON_GetObjectItem(body, "session_id") &&
+        !cJSON_AddStringToObject(body, "session_id", s_turn.session)) {
+        cJSON_Delete(body);
+        turn_fail("OUT OF MEMORY");
+        return;
+    }
+    free(s_turn.sent_text);
+    s_turn.sent_text = muse_chat_ext_copy_prompt(text, &s_turn.sent_text_truncated);
+#endif
     if (!provided) {
         cJSON_AddStringToObject(body, "message", text);
         cJSON_AddStringToObject(body, "output_modality", modality);
@@ -2100,6 +2188,14 @@ static void message_done(int i, const char *final_text)
         free(visible);
     }
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (strcmp(m.id, "local-notice")) {
+        const char *log_text = final_text && final_text[0] ? final_text
+            : m.len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+        bool log_truncated = !(final_text && final_text[0]) && log_text && m.len > strlen(log_text);
+        muse_chat_ext_log_assistant(&s_ext, s_turn.session, m.id, log_text, log_truncated);
+    }
+#endif
     if (s_turn.text) {
         /* The whole text if the pieces didn't add up to it (a line skipped, say): the reader uses it instead. */
         size_t n = m.console_bytes;
@@ -2174,6 +2270,55 @@ static void pending_clear(void)
     s_pending.replies = nullptr;
     s_incoming = false;
 }
+
+#if CONFIG_MUSE_CHAT_SESSIONS
+static void ext_clear_ui(void *)
+{
+    muse_options_clear();
+    muse_state_set_presence(MUSE_PRESENCE_UNKNOWN, nullptr);
+}
+static void ext_clear_pending(void *) { pending_clear(); }
+static void ext_fail_turn(void *, const char *why) { turn_fail(why); }
+static void ext_emit_sent(void *) { emit(MUSE_HATCH_EV_SENT, nullptr); }
+static void ext_close_streams(void *)
+{
+    if (s_conn.sub_id) {
+        stream_t *sub = find_stream(s_conn.sub_id);
+        send_reset(s_conn.sub_id);
+        if (sub) close_stream(sub);
+        s_conn.sub_id = 0;
+    }
+    for (auto &st : s_streams) {
+        if (st.kind == K_HISTORY) {
+            send_reset(st.id);
+            close_stream(&st);
+        }
+    }
+}
+static bool ext_open_sub(void *, const char *body) { return open_subscription_body(body); }
+static int64_t ext_open_history(void *, const char *path)
+{
+    return s_connected ? open_stream(K_HISTORY, "GET", path, nullptr, "application/json", nullptr, true) : 0;
+}
+static void ext_on_sub_failed(void *)
+{
+    disconnect("resubscribe failed");
+    s_auto_next_us = now_us() + s_auto_backoff_us;
+}
+static void ext_schedule_reconnect(void *)
+{
+    s_auto_backoff_us = AUTO_RETRY_MIN_US;
+    s_auto_next_us = now_us();
+}
+static const muse_chat_ext_ops_t *ext_ops(void)
+{
+    static const muse_chat_ext_ops_t ops = {
+        ext_clear_ui, ext_clear_pending, ext_fail_turn, ext_emit_sent, ext_close_streams,
+        ext_open_sub, ext_open_history, ext_on_sub_failed, ext_schedule_reconnect,
+    };
+    return &ops;
+}
+#endif
 
 /* A row of the request already held (sent again, updated). */
 static bool pending_held(const char *id)
@@ -2393,7 +2538,11 @@ static void incoming_play(uint32_t gen)
     cJSON *replies = s_pending.replies;
     s_pending.replies = nullptr;
     s_incoming = false;   /* all of them play here */
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!turn_start(gen, false, s_ext.sub_session)) {
+#else
     if (!turn_start(gen, false)) {
+#endif
         cJSON_Delete(replies);   /* the reply stays in the app */
         return;
     }
@@ -2421,9 +2570,22 @@ static void incoming_play(uint32_t gen)
 static void on_event(cJSON *line)
 {
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
+#if CONFIG_MUSE_CHAT_SESSIONS
+        muse_chat_ext_observe_sub_ack(&s_ext, line);
+#endif
         return;   /* the subscription ack */
     }
     const char *event = cJSON_GetStringValue(cJSON_GetObjectItem(line, "event")) ?: "";
+    cJSON *payload = cJSON_GetObjectItem(line, "payload");
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!muse_chat_ext_event_matches(&s_ext, s_ext.sub_session, payload, line)) {
+        return;
+    }
+    if (!strcmp(event, "message.user")) {
+        muse_chat_ext_log_event(&s_ext, event, payload, line, reply_text);
+        return;
+    }
+#endif
     cJSON *seq = cJSON_GetObjectItem(line, "seq");
     if (cJSON_IsNumber(seq)) {
         int64_t &last = strcmp(event, "message.assistant") ? s_last_seq : s_last_row_seq;
@@ -2433,8 +2595,12 @@ static void on_event(cJSON *line)
         }
         last = v > last ? v : last;
     }
-    cJSON *payload = cJSON_GetObjectItem(line, "payload");
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_log_event(&s_ext, event, payload, line, reply_text);
+    if (!strcmp(event, "agent.status")) {
+#else
     if (!strcmp(event, "agent.status") && !cJSON_IsTrue(cJSON_GetObjectItem(payload, "is_thread"))) {
+#endif
         /* The main chat's status, whoever asked: the face shows it while idle.
          * Older servers send only "status", where a finished run is idle too
          * (as agent_status() reads it). */
@@ -2542,6 +2708,13 @@ static void on_chat_ack(stream_t *s)
     cJSON *root = cJSON_Parse(s->line);
     cJSON *result = cJSON_GetObjectItem(root, "result");
     cJSON *obj = cJSON_IsObject(result) ? result : root;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (!muse_chat_ext_validate_ack(&s_ext, s_turn.session, obj, &s_turn.sent_text, &s_turn.sent_text_truncated,
+                                    ext_ops(), nullptr)) {
+        cJSON_Delete(root);
+        return;
+    }
+#endif
     const char *keys[] = { "message_id", "reply_to_message_id" };
     for (int k = 0; k < 2; k++) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(obj, keys[k]));
@@ -2579,7 +2752,48 @@ static void on_chat_ack(stream_t *s)
                                        "Answer sent. Selection could not be saved.");
     }
     emit(MUSE_HATCH_EV_SENT, nullptr);
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_after_chat_ack(&s_ext, s_turn.session, s_conn.sub_id != 0, &s_turn.sub_retried_404, s_turn.turn_seq,
+                                 s_turn.user_ids[0], s_turn.user_ids[1], s_turn.sent_text, s_turn.sent_text_truncated,
+                                 s_turn.nmsgs > 0 ? s_turn.msgs[0].id : nullptr, s_connected, ext_ops(), nullptr);
+#endif
 }
+
+#if CONFIG_MUSE_CHAT_SESSIONS
+static void history_recover_reply(cJSON *row, cJSON *item)
+{
+    const char *id = msg_id(row, item);
+    int idx = id ? find_msg(id) : -1;
+    if (!id || (idx >= 0 && s_turn.msgs[idx].done)) {
+        return;
+    }
+    if (idx >= 0 && !s_turn.text && s_turn.msgs[idx].len > 0 && s_turn.msgs[idx].tts == TTS_NONE) {
+        char *owned = nullptr;
+        const char *text = reply_text(row, id, &owned);
+        if (text && text[0]) {
+            s_turn.msgs[idx].len = 0;
+            s_turn.msgs[idx].tail[0] = '\0';
+            s_turn.msgs[idx].marker_prefix = 0;
+            s_turn.msgs[idx].inside_marker = false;
+            s_turn.msgs[idx].closing_bracket = false;
+            if (s_turn.texts) {
+                s_turn.texts[idx * TEXT_MAX] = '\0';
+            }
+        }
+        free(owned);
+    }
+    on_message("message.assistant", row, item);
+}
+
+static void on_history_response(stream_t *s, bool ok)
+{
+    if (ok) {
+        s->line[s->len] = '\0';
+    }
+    muse_chat_ext_hist_response(&s_ext, s->id, ok, ok ? s->line : "", s_turn.phase == P_WAIT_REPLY, s_turn.turn_seq,
+                                s_turn.nmsgs > 0 ? s_turn.msgs[0].id : nullptr, reply_text, history_recover_reply);
+}
+#endif
 
 /* ---- Turn: speech ---- */
 
@@ -2923,6 +3137,11 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         s->len += take;
         break;
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    case K_HISTORY:
+        muse_chat_ext_hist_append(&s->line, &s->cap, &s->len, &s->overflow, data.data(), data.size(), SUB_LINE_MAX);
+        break;
+#endif
     case K_TTS:
         if (s->msg == s_turn.tts_msg) {
             tts_data(data.data(), data.size());
@@ -2944,6 +3163,17 @@ static bool stream_end(stream_t *s, bool ok)
 {
     switch (s->kind) {
     case K_SUB:
+#if CONFIG_MUSE_CHAT_SESSIONS
+        if (!ok && s_ext.sub_session[0] && s->status == 404) {
+            close_stream(s);
+            s_conn.sub_id = 0;
+            return muse_chat_ext_handle_sub_404(&s_ext, s_turn.phase == P_WAIT_REPLY, s_turn.acked,
+                                                &s_turn.sub_retried_404, s_turn.session, s_turn.turn_seq,
+                                                s_turn.user_ids[0], s_turn.user_ids[1],
+                                                s_turn.nmsgs > 0 ? s_turn.msgs[0].id : nullptr, s_connected,
+                                                ext_ops(), nullptr);
+        }
+#endif
         ESP_LOGW(TAG, "subscription ended");
         return false;
     case K_DICT:
@@ -2976,6 +3206,12 @@ static bool stream_end(stream_t *s, bool ok)
         close_stream(s);
         break;
     }
+#if CONFIG_MUSE_CHAT_SESSIONS
+    case K_HISTORY:
+        on_history_response(s, ok && !s->overflow);
+        close_stream(s);
+        break;
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
     case K_CALL:
     case K_END_CALL: {
@@ -3014,6 +3250,11 @@ static bool on_frame(const DecodedServiceFrame &f)
         if (f.response.status >= 400) {
             return on_http_error(s, f.response);
         }
+#if CONFIG_MUSE_CHAT_SESSIONS
+        if (s->kind == K_SUB) {
+            muse_chat_ext_on_sub_ready(&s_ext, s_turn.phase == P_IDLE, ext_ops(), nullptr);
+        }
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
         if (s->kind == K_CALL) {
             const char *date = nullptr;
@@ -3182,6 +3423,12 @@ static bool call_busy(void)
 
 static void handle(const cmd_t &cmd)
 {
+#if CONFIG_MUSE_CHAT_SESSIONS
+    if (cmd.type != CMD_FORGET && cmd.type != CMD_SET_SESSION && muse_chat_ext_is_dirty(&s_ext)) {
+        muse_chat_ext_apply_session_change(&s_ext, s_turn.phase != P_IDLE, s_connected,
+                                           s_pending.active || s_pending.replies != nullptr, ext_ops(), nullptr);
+    }
+#endif
     switch (cmd.type) {
     case CMD_CONNECT:
         if (s_turn.phase == P_IDLE && !call_busy()) {
@@ -3201,13 +3448,26 @@ static void handle(const cmd_t &cmd)
          * it took are before the floor this sets. */
         muse_review_forget();
 #endif
+#if CONFIG_MUSE_CHAT_SESSIONS
+        muse_chat_ext_on_forget(&s_ext);
+#endif
         forget_vm();
         s_auto_next_us = 0;
         s_auto_backoff_us = AUTO_RETRY_MIN_US;
         break;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    case CMD_SET_SESSION:
+        muse_chat_ext_apply_session_change(&s_ext, s_turn.phase != P_IDLE, s_connected,
+                                           s_pending.active || s_pending.replies != nullptr, ext_ops(), nullptr);
+        break;
+#endif
     case CMD_BEGIN:
         if (cmd.gen == s_gen.load()) {
+#if CONFIG_MUSE_CHAT_SESSIONS
+            turn_begin(cmd.gen, cmd.has_session ? cmd.session : nullptr);
+#else
             turn_begin(cmd.gen);
+#endif
         }
         break;
     case CMD_END:
@@ -3360,6 +3620,10 @@ static void hatch_task(void *arg)
                 handle(cmd);
             }
         }
+#if CONFIG_MUSE_CHAT_SESSIONS
+        muse_chat_ext_poll(&s_ext, s_turn.phase == P_IDLE, s_connected, s_conn.sub_id != 0,
+                           s_pending.active || s_pending.replies != nullptr, ext_ops(), nullptr);
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
         if (!muse_voice_call_poll()) {
             drop_connection("call send failed");
@@ -3438,10 +3702,20 @@ static void hatch_task(void *arg)
 
 /* ---- Public API ---- */
 
-static void post(cmd_type_t type, uint32_t gen)
+static void post(cmd_type_t type, uint32_t gen
+#if CONFIG_MUSE_CHAT_SESSIONS
+                 , const char *session = nullptr
+#endif
+)
 {
     if (s_cmds) {
         cmd_t cmd{ type, gen, nullptr };
+#if CONFIG_MUSE_CHAT_SESSIONS
+        if (session) {
+            cmd.has_session = true;
+            strlcpy(cmd.session, session, sizeof(cmd.session));
+        }
+#endif
         xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(100));
     }
 }
@@ -3498,6 +3772,9 @@ extern "C" void muse_hatch_start(void)
         if (!s.line) lines = false;
     }
     s_turn.tts_msg = -1;
+#if CONFIG_MUSE_CHAT_SESSIONS
+    muse_chat_ext_mark_dirty(&s_ext);
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
     muse_voice_call_init();   /* calls stay unavailable if it fails; notes still work */
 #endif
@@ -3524,6 +3801,14 @@ extern "C" void muse_hatch_chat_forget(void)
     post(CMD_FORGET, 0);
 }
 
+#if CONFIG_MUSE_CHAT_SESSIONS
+extern "C" void muse_chat_session_changed(void)
+{
+    muse_chat_ext_mark_dirty(&s_ext);
+    post(CMD_SET_SESSION, 0);
+}
+#endif
+
 extern "C" bool muse_hatch_ready(void)
 {
     return s_cmds && muse_hatch_configured() && muse_wifi_connected();
@@ -3538,7 +3823,7 @@ extern "C" muse_chat_fail_t muse_chat_turn_failure(void)
 }
 #endif
 
-extern "C" void muse_hatch_turn_begin(void)
+static void begin_turn(const char *session)
 {
 #if CONFIG_MUSE_RESEND_NOTES
     s_last_fail = MUSE_CHAT_FAIL_NONE;
@@ -3546,8 +3831,25 @@ extern "C" void muse_hatch_turn_begin(void)
     uint32_t gen = ++s_gen;
     xStreamBufferReset(s_in);
     drain_out();
+#if CONFIG_MUSE_CHAT_SESSIONS
+    post(CMD_BEGIN, gen, session);
+#else
+    (void)session;
     post(CMD_BEGIN, gen);
+#endif
 }
+
+extern "C" void muse_hatch_turn_begin(void)
+{
+    begin_turn(nullptr);
+}
+
+#if CONFIG_MUSE_CHAT_SESSIONS
+extern "C" void muse_chat_turn_begin_session(const char *session_id)
+{
+    begin_turn(session_id ? session_id : "");
+}
+#endif
 
 extern "C" void muse_hatch_turn_audio(const int16_t *pcm, size_t frames)
 {
