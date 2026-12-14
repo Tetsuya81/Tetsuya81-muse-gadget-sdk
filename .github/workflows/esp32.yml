@@ -23,7 +23,7 @@ on:
         default: false
   pull_request:
   push:
-    branches: [main]
+    branches: [main, stopwatch]
 
 permissions:
   contents: read
@@ -41,8 +41,8 @@ env:
   # "all_boards" ticked builds them all.
   BOARD_FILTER: ${{ !inputs.all_boards && 'muse-m5stack-stopwatch' || '' }}
 
-# PRs cancel superseded runs; main queues them so a web flasher deploy
-# always finishes.
+# PRs cancel superseded runs; pushes queue them, so a web flasher deploy on
+# main always finishes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -578,10 +578,10 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
         run: ../.github/esp32/setup_idf.sh "$IDF_VERSION" "$IDF_COMMIT" "$TARGETS"
 
-      # Only runs on main (a push or a dispatch) save the install, as with
-      # ccache below, and only one group's job (they all install the same).
+      # Only runs on main or stopwatch (a push or a dispatch) save the install,
+      # as with ccache below, and only one group's job (they all install the same).
       - name: Save ESP-IDF
-        if: github.ref == 'refs/heads/main' && matrix.group == fromJSON(needs.plan.outputs.matrix).include[0].group && steps.idf.outputs.cache-hit != 'true'
+        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stopwatch') && matrix.group == fromJSON(needs.plan.outputs.matrix).include[0].group && steps.idf.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -592,7 +592,8 @@ jobs:
       # Pull requests start from main's objects. A run on main (a push or a
       # dispatch) builds from scratch, so the firmware main publishes never
       # reuses an earlier build's objects; it saves them for the pull requests
-      # after it.
+      # after it. Runs on stopwatch publish nothing, so they reuse and save
+      # their own objects to keep each push quick.
       - name: Restore ccache
         if: github.ref != 'refs/heads/main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -611,7 +612,7 @@ jobs:
           ../.github/esp32/build_group.sh
 
       - name: Save ccache
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stopwatch')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.ccache
