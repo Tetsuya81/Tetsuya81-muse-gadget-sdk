@@ -60,6 +60,8 @@ typedef struct {
 static int s_lock;
 static char s_ssid[MUSE_SSID_MAX + 1], s_pass[MUSE_PASS_MAX + 1], s_fail[40];
 static uint32_t s_creds_gen;
+static char s_select[MUSE_SSID_MAX + 1];
+static bool s_creds_pending;
 static volatile bool s_editing, s_chosen, s_away;
 static unsigned s_edit_setup_gen;
 static saved_net_t s_saved[MUSE_WIFI_SAVED_MAX];
